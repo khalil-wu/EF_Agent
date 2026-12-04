@@ -422,7 +422,7 @@ def segment_signal(source_id: str, window_s: float, stride_s: float | None = Non
         "status": "ok",
         "artifact": _public(record),
         "summary": record["summary"],
-        "next_step_hint": f"已生成窗口表 {art_id}（{len(rows)} 窗）；若需计算频带功率、相对功率、差分熵（DE）、Hjorth、不对称或连接性，请直接调用 extract_features(windows_id='{art_id}', channels=[...], features=[...], custom_bands=..., welch=...)，勿手写 Welch/Butterworth/Hjorth 脚本。",
+        "next_step_hint": f"已生成窗口表 {art_id}（{len(rows)} 窗）；内置 extract_features 已原生支持 features=['bandpower', 'de', 'hjorth', 'asymmetry', 'connectivity']（其中 bandpower 同时返回绝对与相对功率，de 默认即 3 阶零相位 Butterworth + ddof=1 + bit，hjorth 含 activity/mobility/complexity）。请直接调用 extract_features(windows_id='{art_id}', channels=[...], features=[...], custom_bands=..., welch=...) 并可配合 export('csv')，无需手写 Welch/Butterworth/DE/Hjorth 脚本。",
     }
 
 

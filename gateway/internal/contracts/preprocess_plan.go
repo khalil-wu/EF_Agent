@@ -187,8 +187,15 @@ func CompilePreprocessPlan(raw json.RawMessage) (json.RawMessage, error) {
 			return nil, fmt.Errorf("user_fields 中的 %s 不是已提供的科学参数字段", field)
 		}
 	}
+	if seen["remove_baseline"] && plan.DropBaseline != nil && *plan.DropBaseline &&
+		(seen["crop"] || (fields["crop_start_s"] != nil && string(fields["crop_start_s"]) != "null") || (fields["crop_end_s"] != nil && string(fields["crop_end_s"]) != "null")) {
+		return nil, fmt.Errorf("remove_baseline 已设置 drop_baseline=true（自动减去并丢弃前 baseline_seconds 秒并保留后续刺激段），无需再同时指定 crop / crop_start_s / crop_end_s；请删除 crop 相关参数与操作后重试")
+	}
 	for field := range fields {
 		if owner := preprocessingOwner(field); owner != "" && !seen[owner] {
+			if field == "select_channels" && seen["pick_eeg"] {
+				return nil, fmt.Errorf("已使用 pick_eeg（自动保留全部 EEG 通道并剔除外周通道），无需再传 select_channels；若需挑选指定通道子集，请把 operations 中的 pick_eeg 改为 pick_channels")
+			}
 			return nil, fmt.Errorf("参数 %s 需要对应的 %s 操作，不能静默忽略", field, owner)
 		}
 	}

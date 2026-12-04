@@ -773,6 +773,51 @@ func (s *Session) countPriorEmptySliceWarnings() int {
 	return n
 }
 
+func topSearchChunkID(raw string) string {
+	var parsed struct {
+		Chunks []struct {
+			ChunkID string `json:"chunk_id"`
+		} `json:"chunks"`
+	}
+	if json.Unmarshal([]byte(raw), &parsed) != nil || len(parsed.Chunks) == 0 {
+		return ""
+	}
+	return parsed.Chunks[0].ChunkID
+}
+
+func annotateRepeatedSearchResult(s *Session, toolName string, result json.RawMessage) json.RawMessage {
+	if toolName != "search_knowledge" || len(result) == 0 {
+		return result
+	}
+	topID := topSearchChunkID(string(result))
+	if topID == "" {
+		return result
+	}
+	samePrior := 0
+	for i := s.runStart; i < len(s.Messages); i++ {
+		m := s.Messages[i]
+		if m.Role == "tool" && m.Name == "search_knowledge" && topSearchChunkID(m.Content) == topID {
+			samePrior++
+		}
+	}
+	if samePrior == 0 {
+		return result
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(result, &obj) != nil || obj == nil {
+		return result
+	}
+	warn := "本次 search_knowledge 返回的主匹配片段与前一次检索完全相同；继续微调 query 或保留 doc_type 过滤通常不会发现新文档。请去掉 doc_type 过滤、改用 read_document(doc_id=...) 阅读已命中文档，或基于当前已核验原文作答。"
+	if samePrior >= 2 {
+		warn = "【连续多次检索返回相同结果】本轮已有多次 search_knowledge 命中同一批片段（" + topID + "），请立即停止重复检索：若需完整内容请去掉 doc_type 或调用 read_document(doc_id=...)，否则直接基于已获得的真实片段组织最终回答。"
+	}
+	obj["search_loop_warning"], _ = json.Marshal(warn)
+	if out, err := json.Marshal(obj); err == nil {
+		return out
+	}
+	return result
+}
+
 func (s *Session) identicalFailures(c ToolCall) (int, harness.ErrorCategory, string) {
 	want := canonicalArgs(c.Args)
 	calls := map[string]bool{}
@@ -1056,6 +1101,8 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 	}
 	if isErr {
 		result = escalateRepeatedToolError(s, c.Name, result)
+	} else {
+		result = annotateRepeatedSearchResult(s, c.Name, result)
 	}
 	if isErr && !toolDef.PartialResultOnError {
 		presentation = result
@@ -1324,6 +1371,9 @@ func executeParallelReadonlyBatch(ctx context.Context, cfg Config, s *Session, c
 		presentation := result
 		if !out.shortCircuit && cfg.Hooks.AfterTool != nil {
 			result, isErr = cfg.Hooks.AfterTool(ctx, s, c, result, isErr)
+		}
+		if !isErr {
+			result = annotateRepeatedSearchResult(s, c.Name, result)
 		}
 		if isErr {
 			result = escalateRepeatedToolError(s, c.Name, result)

@@ -355,7 +355,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "search_knowledge", "version": "2.1",
-        "description": "检索项目知识与会话文档，返回可引用原文与出处。k 是主匹配数量；笔记的已核对来源链接另带最多两个原文片段，图谱另带最多两个支持片段。论文结论与公式优先引用返回的原文；笔记用于导读。scope=session 查上传文档，project 查领域知识，all 合并；doc_type=documentation 查官方文档。引用写 [k_id]，上传文档全文用 read_document。",
+        "description": "检索项目知识与会话文档，返回可引用原文与出处。k 是主匹配数量；笔记的已核对来源链接另带最多两个原文片段，图谱另带最多两个支持片段。默认不传 doc_type 即可同时检索方法/数据集指南（note）、论文（paper）与官方文档（documentation）；仅在明确只要单一类型时才填 doc_type。scope=session 查上传文档，project 查领域知识，all 合并；引用写 [k_id]，查看某篇知识库或上传文档完整正文用 read_document(doc_id=...)。",
         "input_schema": {"type": "object", "properties": {
             "query": {"type": "string"}, "k": {"type": "integer", "default": 5},
             "domain": {"type": "string"}, "doc_type": {"type": "string", "enum": ["note", "paper", "documentation", "document"]},

@@ -328,7 +328,29 @@ class KnowledgeIndex:
                     ranked_facts.append((priority, r.unresolved, -rel_score, self.graph.fact_row(r)))
             ranked_facts.sort(key=lambda x: x[:3])
             facts = [{**f[3], "evidence": [cid for cid in f[3]["evidence"] if ok(self.by_id[cid])]} for f in ranked_facts]
-        return {**bundle_facts(rows, facts, self.by_id), "entities": entities}
+        out = {**bundle_facts(rows, facts, self.by_id), "entities": entities}
+        if doc_type:
+            included_docs = {r.get("doc_id") for r in rows if r.get("doc_id")}
+            alt_docs: list[str] = []
+            seen_alt: set[str] = set()
+            for idx_u in order[:12]:
+                c_u = self.chunks[idx_u]
+                if c_u.doc_type == doc_type or c_u.doc_id in included_docs or c_u.doc_id in seen_alt:
+                    continue
+                if domain and c_u.domain != domain:
+                    continue
+                if tasks and not (set(tasks) & set(c_u.tasks)):
+                    continue
+                seen_alt.add(c_u.doc_id)
+                alt_docs.append(f"{c_u.doc_id}({c_u.doc_type})")
+                if len(alt_docs) >= 4:
+                    break
+            if alt_docs:
+                out["filter_hint"] = (
+                    f"当前指定了 doc_type={doc_type!r}，已过滤掉其他类型的高相关文档："
+                    f"{'、'.join(alt_docs)}。若未命中所需内容，请去掉 doc_type 参数重搜或直接调用 read_document(doc_id=...)。"
+                )
+        return out
 
     def get(self, chunk_id: str) -> dict | None:
         c = self.by_id.get(chunk_id)

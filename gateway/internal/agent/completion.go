@@ -111,7 +111,7 @@ func planContext(s *Session) string {
 
 var (
 	referenceID     = regexp.MustCompile(`\b(?:art|sig|k)_[0-9a-f]{6,}[A-Za-z0-9_]*`)
-	artifactLink    = regexp.MustCompile(`artifact://([^)\s\]"'>]+)`)
+	artifactLink    = regexp.MustCompile(`artifact://([A-Za-z0-9_.-]+)`)
 	artifactLinkExt = regexp.MustCompile(`\.[A-Za-z0-9]{1,8}$`)
 )
 

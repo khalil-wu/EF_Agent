@@ -67,12 +67,18 @@ var quotePunctReplacer = strings.NewReplacer(
 	"−", "-",
 )
 
-var quoteSpaceAroundPunctRe = regexp.MustCompile(`\s*([()\[\]{},.;:!?~])\s*`)
+var (
+	quoteSpaceAroundPunctRe = regexp.MustCompile(`\s*([()\[\]{},.;:!?~])\s*`)
+	quoteLineListPrefixRe   = regexp.MustCompile(`(?m)^\s*(?:\(\d+\)|\d+[.)、])\s+`)
+	quoteInlineListPrefixRe = regexp.MustCompile(`([:：;；])\s*(?:\(\d+\)|\d+[.)])\s+`)
+)
 
-// NormalizeQuoteText strips Markdown backticks/bold markers, converts full-width brackets/punctuation
-// to ASCII half-width, collapses whitespace, and normalizes spacing around punctuation.
+// NormalizeQuoteText strips Markdown backticks/bold markers, numbered list prefixes, converts full-width
+// brackets/punctuation to ASCII half-width, collapses whitespace, and normalizes spacing around punctuation.
 func NormalizeQuoteText(s string) string {
-	replaced := quotePunctReplacer.Replace(s)
+	stripped := quoteLineListPrefixRe.ReplaceAllString(s, "")
+	stripped = quoteInlineListPrefixRe.ReplaceAllString(stripped, "$1 ")
+	replaced := quotePunctReplacer.Replace(stripped)
 	collapsed := strings.Join(strings.Fields(replaced), " ")
 	return strings.TrimSpace(quoteSpaceAroundPunctRe.ReplaceAllString(collapsed, "$1"))
 }

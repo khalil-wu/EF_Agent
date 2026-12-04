@@ -10,7 +10,7 @@ import (
 
 var (
 	fencedBlockRe   = regexp.MustCompile("(?s)```([A-Za-z0-9_+\\-]*)\\s*\\n?(.*?)```")
-	inlineIDOrURLRe = regexp.MustCompile(`(?i)(?:https?://\S+|artifact://[^\s)\]"'>]+|\b(?:art|sig|vid|img|doc|k|ses|ws|upl|run)_[0-9a-zA-Z_\-]+)`)
+	inlineIDOrURLRe = regexp.MustCompile(`(?i)(?:https?://\S+|artifact://[A-Za-z0-9_.-]+|\b(?:art|sig|vid|img|doc|k|ses|ws|upl|run)_[0-9a-zA-Z_\-]+)`)
 	versionOrStepRe = regexp.MustCompile(`(?m)(?:@\d+\.\d+(?:\.\d+)?|\bv\d+\.\d+(?:\.\d+)?\b|^\s*#{1,6}\s*\d+\.\d+(?:\.\d+)?\b|\b\d+\.\d+\.\d+\b)`)
 
 	// Matches decimal numbers (with optional leading +/- or Unicode minus, and optional trailing %)
