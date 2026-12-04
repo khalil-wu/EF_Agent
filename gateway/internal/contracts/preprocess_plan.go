@@ -207,7 +207,7 @@ func CompilePreprocessPlan(raw json.RawMessage) (json.RawMessage, error) {
 	if required == nil {
 		required = []map[string]any{}
 	}
-	if !containsField(plan.UserFields, "full_record") {
+	if !containsField(plan.UserFields, "full_record") || seen["crop"] {
 		plan.FullRecord = false
 	}
 	if !containsField(plan.UserFields, "output_channels") {

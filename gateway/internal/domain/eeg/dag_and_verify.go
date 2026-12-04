@@ -246,7 +246,8 @@ func VerifyPreprocessArtifact(storage string, manifests []*contracts.Manifest, g
 		return 0, fmt.Errorf("输出通道或通道顺序与要求不一致")
 	}
 	if goal.Requirements.FullRecord {
-		if err := VerifyFullRecord(storage, manifests, goal.SourceID, signal.Segments); err != nil {
+		dropS := baselineDropSeconds(summary.Settings, goal.Requirements.Steps)
+		if err := VerifyFullRecordWithBaselineDrop(storage, manifests, goal.SourceID, signal.Segments, dropS); err != nil {
 			return 0, err
 		}
 	}
@@ -304,7 +305,42 @@ func VerifySignalFile(storage, path, expectedHash string) error {
 	return nil
 }
 
+func baselineDropSeconds(actualSteps, requiredSteps []map[string]any) float64 {
+	extract := func(steps []map[string]any) (float64, bool) {
+		total := 0.0
+		found := false
+		for _, st := range steps {
+			if op, _ := st["op"].(string); op != "remove_baseline" {
+				continue
+			}
+			if drop, ok := st["drop"].(bool); ok && !drop {
+				continue
+			}
+			secs := float64(3)
+			if v, ok := st["actual_seconds"].(float64); ok && v > 0 {
+				secs = v
+			} else if v, ok := st["seconds"].(float64); ok && v > 0 {
+				secs = v
+			}
+			total += secs
+			found = true
+		}
+		return total, found
+	}
+	if s, ok := extract(actualSteps); ok {
+		return s
+	}
+	if s, ok := extract(requiredSteps); ok {
+		return s
+	}
+	return 0
+}
+
 func VerifyFullRecord(storage string, manifests []*contracts.Manifest, source string, segments []map[string]any) error {
+	return VerifyFullRecordWithBaselineDrop(storage, manifests, source, segments, 0)
+}
+
+func VerifyFullRecordWithBaselineDrop(storage string, manifests []*contracts.Manifest, source string, segments []map[string]any, baselineDropS float64) error {
 	var original []map[string]any
 	if strings.HasPrefix(source, "art_") {
 		record, err := artifacts.Load(storage, source)
@@ -337,7 +373,16 @@ func VerifyFullRecord(storage string, manifests []*contracts.Manifest, source st
 	for i, segment := range original {
 		for _, field := range []string{"original_start_s", "original_end_s"} {
 			value, known := segment[field]
-			if !known || !EqualParameter(value, segments[i][field]) {
+			if !known {
+				return fmt.Errorf("完整记录覆盖不匹配：第 %d 段 %s 改变或缺失", i+1, field)
+			}
+			expected := value
+			if field == "original_start_s" && baselineDropS > 0 {
+				if f, ok := value.(float64); ok {
+					expected = f + baselineDropS
+				}
+			}
+			if !EqualParameter(expected, segments[i][field]) {
 				return fmt.Errorf("完整记录覆盖不匹配：第 %d 段 %s 改变或缺失", i+1, field)
 			}
 		}

@@ -242,7 +242,9 @@ func (l *ExecutionEvidenceLedger) TrailingUnrecoveredFailure(runSeq int) (bool, 
 		if r.RunSeq != runSeq {
 			break
 		}
-		if r.ToolName == "update_plan" || r.ToolName == "read_skill" {
+		if r.ToolName == "update_plan" || r.ToolName == "read_skill" ||
+			r.ToolName == "read_artifact" || r.ToolName == "read_file" ||
+			r.ToolName == "list_files" || r.ToolName == "workspace_files" {
 			continue
 		}
 		if r.Succeeded {
