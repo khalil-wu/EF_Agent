@@ -218,7 +218,7 @@ def run_one(gw: str, task: dict, utterance_idx: int, fixture_dir: Path, verbose=
     req = exp.get("required_tools", [])
     forb = exp.get("forbidden_tools", [])
     coverage = (sum(1 for t in req if t in called) / len(req)) if req else 1.0
-    extraneous = [t for t in called if req and t not in req and t != "read_skill"]
+    extraneous = [t for t in called if req and t not in req and t not in ("read_skill", "update_plan")]
     forbidden_hit = [t for t in called if t in forb]
 
     truth = exp.get("feasibility", "feasible")

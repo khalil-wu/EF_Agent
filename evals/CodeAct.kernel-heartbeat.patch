@@ -1,0 +1,12 @@
+diff --git a/brainbench/codeact/engine.py b/brainbench/codeact/engine.py
+--- a/brainbench/codeact/engine.py
++++ b/brainbench/codeact/engine.py
+@@ -369,6 +369,8 @@ class DockerKernel:
+             self.started = True
+             self.client = BlockingKernelClient(connection_file=str(connection_file))
+             self.client.load_connection_file()
++            # Container startup can exceed the default one-second heartbeat grace.
++            self.client.hb_channel.time_to_dead = 10
+             self.client.start_channels()
+             self.client.wait_for_ready(timeout=30)
+             self.context.audit.update({

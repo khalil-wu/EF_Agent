@@ -32,6 +32,7 @@ type Message struct {
 	CitationIDs      []string           `json:"citation_ids,omitempty"`
 	Timestamp        *time.Time         `json:"ts,omitempty"`
 	Images           []ImageInput       `json:"-"` // materialized only for provider requests, never saved as base64 in the transcript
+	Reasoning        string             `json:"-"` // transient within-run CoT for reasoning-enabled tool loops (e.g. DeepSeek); never persisted to disk
 }
 
 type ImageInput struct {
@@ -52,11 +53,12 @@ type imageURL struct {
 }
 
 type providerMessage struct {
-	Role       string     `json:"role"`
-	Content    any        `json:"content,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	Name       string     `json:"name,omitempty"`
+	Role             string     `json:"role"`
+	Content          any        `json:"content,omitempty"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
+	Name             string     `json:"name,omitempty"`
 }
 
 type InputAttachment struct {
@@ -231,6 +233,9 @@ func (c *Client) Stream(ctx context.Context, msgs []Message, tools []ToolSpec, o
 		}
 		providerMessages[index] = providerMessage{Role: message.Role, Content: content, ToolCallID: message.ToolCallID, Name: message.Name,
 			ToolCalls: append([]ToolCall(nil), message.ToolCalls...)}
+		if message.Role == "assistant" && len(message.ToolCalls) > 0 && message.Reasoning != "" {
+			providerMessages[index].ReasoningContent = message.Reasoning
+		}
 		for call := range providerMessages[index].ToolCalls {
 			providerMessages[index].ToolCalls[call].ArgumentsError = ""
 		}
@@ -238,18 +243,23 @@ func (c *Client) Stream(ctx context.Context, msgs []Message, tools []ToolSpec, o
 	body, _ := json.Marshal(request{Model: c.Model, Messages: providerMessages, Tools: tools, Stream: true,
 		StreamOptions: map[string]any{"include_usage": true}, Temperature: 0.2, MaxTokens: c.MaxTokens})
 	var err error
+	var retryWait time.Duration
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if attempt > 1 {
+			wait := retryWait
+			if wait <= 0 {
+				wait = time.Duration(1<<(attempt-2)) * time.Second
+			}
 			select {
 			case <-ctx.Done():
 				out <- Event{Type: "error", Err: ctx.Err()}
 				return
-			case <-time.After(time.Duration(1<<(attempt-2)) * time.Second):
+			case <-time.After(wait):
 			}
 		}
 		var emitted bool
 		var status int
-		emitted, status, err = c.attempt(ctx, body, out)
+		emitted, status, retryWait, err = c.attempt(ctx, body, out)
 		if err == nil || emitted || !retryable(err, status) {
 			break
 		}
@@ -261,10 +271,10 @@ func (c *Client) Stream(ctx context.Context, msgs []Message, tools []ToolSpec, o
 }
 
 // attempt runs one HTTP round trip. emitted reports whether any delta was sent to out.
-func (c *Client) attempt(ctx context.Context, body []byte, out chan<- Event) (emitted bool, status int, err error) {
+func (c *Client) attempt(ctx context.Context, body []byte, out chan<- Event) (emitted bool, status int, retryAfter time.Duration, err error) {
 	req, err := http.NewRequestWithContext(ctx, "POST", c.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return false, 0, err
+		return false, 0, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.APIKey != "" {
@@ -272,13 +282,22 @@ func (c *Client) attempt(ctx context.Context, body []byte, out chan<- Event) (em
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return false, 0, err
+		return false, 0, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			var secs int
+			if _, scanErr := fmt.Sscanf(ra, "%d", &secs); scanErr == nil && secs > 0 {
+				if secs > 45 {
+					secs = 45
+				}
+				retryAfter = time.Duration(secs) * time.Second
+			}
+		}
 		b, readErr := io.ReadAll(resp.Body)
 		if readErr != nil {
-			return false, resp.StatusCode, readErr
+			return false, resp.StatusCode, retryAfter, readErr
 		}
 		var apiError struct {
 			Error struct {
@@ -296,7 +315,7 @@ func (c *Client) attempt(ctx context.Context, body []byte, out chan<- Event) (em
 		if requestID == "" {
 			requestID = resp.Header.Get("CF-Ray")
 		}
-		return false, resp.StatusCode, fmt.Errorf("llm %d: %s (host=%s request_id=%s)", resp.StatusCode, message, req.URL.Host, requestID)
+		return false, resp.StatusCode, retryAfter, fmt.Errorf("llm %d: %s (host=%s request_id=%s)", resp.StatusCode, message, req.URL.Host, requestID)
 	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 1<<20), 1<<24)
@@ -335,10 +354,10 @@ func (c *Client) attempt(ctx context.Context, body []byte, out chan<- Event) (em
 			} `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			return emitted, 0, fmt.Errorf("invalid LLM stream: %w", err)
+			return emitted, 0, 0, fmt.Errorf("invalid LLM stream: %w", err)
 		}
 		if chunk.Error != nil {
-			return emitted, 0, fmt.Errorf("LLM: %s", chunk.Error.Message)
+			return emitted, 0, 0, fmt.Errorf("LLM: %s", chunk.Error.Message)
 		}
 		if chunk.Usage != nil {
 			usage = chunk.Usage
@@ -363,11 +382,11 @@ func (c *Client) attempt(ctx context.Context, body []byte, out chan<- Event) (em
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return emitted, 0, err
+		return emitted, 0, 0, err
 	}
 	if !finished {
-		return emitted, 0, io.ErrUnexpectedEOF
+		return emitted, 0, 0, io.ErrUnexpectedEOF
 	}
 	out <- Event{Type: "done", Usage: usage, FinishReason: finishReason}
-	return true, 0, nil
+	return true, 0, 0, nil
 }

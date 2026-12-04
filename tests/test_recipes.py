@@ -49,7 +49,8 @@ def test_native_recipe_replays_fir_de_hjorth_exactly_with_units_and_selected_tim
     ast.parse(script)
     assert features["artifact_id"] not in script and processed["artifact_id"] not in script
     assert "scipy" not in script and "filter_data" not in script
-    assert recipe["summary"]["native_steps"] == ["preprocess@1.3", "segment_signal@1.3", "extract_features@1.6"]
+    assert recipe["summary"]["native_steps"] == [
+        item["provenance"]["created_by"] for item in (processed, windows, features)]
     script = script.replace("OUTPUT_PATH = None", "OUTPUT_PATH = 'results/replayed-features.csv'")
     result = run_python(script, "native-feature-replay", timeout_s=120, workspace_id=workspace_record["workspace_id"])
     assert result["status"] == "ok", result.get("error")
@@ -93,7 +94,7 @@ def test_native_recipe_replays_cleaning_selected_trial_and_signal_export(workspa
     assert result["status"] == "ok", result.get("error")
     assert result["manifests"][0]["trial_index"] == 1
     replayed = next(item for item in reversed(result["artifacts"]) if item["kind"] == "normalized_signal"
-                    and item["provenance"]["created_by"] == "preprocess@1.3")
+                    and item["provenance"]["created_by"] == processed["provenance"]["created_by"])
     np.testing.assert_array_equal(np.load(replayed["uri"]), np.load(processed["uri"]))
     replayed_record = store.load_artifact(replayed["artifact_id"])
     assert replayed_record["signal"] == store.load_artifact(processed["artifact_id"])["signal"]

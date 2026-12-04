@@ -1,0 +1,221 @@
+entities:
+- id: paper_mirandacorrea2018
+  type: paper
+  name: 'AMIGOS: A Dataset for Affect, Personality and Mood Research on Individuals
+    and Groups'
+  aliases:
+  - 'AMIGOS: A Dataset for Affect, Personality and Mood Research on Individuals and
+    Groups'
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_mirandacorrea2018#第 1 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2017'
+    source_url: https://arxiv.org/abs/1702.02510
+- id: paper_lee2024_eav
+  type: paper
+  name: 'EAV: EEG-Audio-Video Dataset for Emotion Recognition in Conversational Contexts'
+  aliases:
+  - 'EAV: EEG-Audio-Video Dataset for Emotion Recognition in Conversational Contexts'
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_lee2024_eav#第 1 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2024'
+    source_url: https://www.nature.com/articles/s41597-024-03838-4
+- id: paper_bigdely2015_prep
+  type: paper
+  name: 'The PREP pipeline: standardized preprocessing for large-scale EEG analysis'
+  aliases:
+  - 'The PREP pipeline: standardized preprocessing for large-scale EEG analysis'
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_bigdely2015_prep#第 1 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2015'
+    source_url: https://doi.org/10.3389/fninf.2015.00016
+- id: paper_piontonachini2019
+  type: paper
+  name: 'ICLabel: An automated electroencephalographic independent component classifier,
+    dataset, and website'
+  aliases:
+  - 'ICLabel: An automated electroencephalographic independent component classifier,
+    dataset, and website'
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_piontonachini2019#Abstract
+  attrs:
+    fulltext_available: true
+    source_format: html
+    year: '2019'
+    source_url: https://pmc.ncbi.nlm.nih.gov/articles/PMC6592775/
+- id: paper_jas2017
+  type: paper
+  name: 'Autoreject: Automated artifact rejection for MEG and EEG data'
+  aliases:
+  - 'Autoreject: Automated artifact rejection for MEG and EEG data'
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_jas2017#第 1 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2017'
+    source_url: https://arxiv.org/abs/1612.08194
+- id: paper_guo2017
+  type: paper
+  name: On Calibration of Modern Neural Networks
+  aliases:
+  - On Calibration of Modern Neural Networks
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_guo2017#第 1 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2017'
+    source_url: https://arxiv.org/abs/1706.04599
+- id: paper_lawhern2018_eegnet
+  type: paper
+  name: 'EEGNet: a compact convolutional neural network for EEG-based brain-computer
+    interfaces'
+  aliases:
+  - 'EEGNet: a compact convolutional neural network for EEG-based brain-computer interfaces'
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_lawhern2018_eegnet#第 1 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2018'
+    source_url: https://arxiv.org/abs/1611.08024
+- id: paper_wang2024_eegpt
+  type: paper
+  name: 'EEGPT: Pretrained Transformer for Universal and Reliable Representation of
+    EEG Signals'
+  aliases:
+  - 'EEGPT: Pretrained Transformer for Universal and Reliable Representation of EEG
+    Signals'
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_wang2024_eegpt#第 1 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2024'
+    source_url: https://proceedings.neurips.cc/paper_files/paper/2024/hash/4540d267eeec4e5dbd9dae9448f0b739-Abstract-Conference.html
+- id: paper_pernet2019_eegbids
+  type: paper
+  name: EEG-BIDS, an extension to the brain imaging data structure for electroencephalography
+  aliases:
+  - EEG-BIDS, an extension to the brain imaging data structure for electroencephalography
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_pernet2019_eegbids#第 1 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2019'
+    source_url: https://www.nature.com/articles/s41597-019-0104-8
+- id: paper_koelstra2012
+  type: paper
+  name: 'DEAP: A Database for Emotion Analysis Using Physiological Signals'
+  aliases:
+  - 'DEAP: A Database for Emotion Analysis Using Physiological Signals'
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_koelstra2012#第 2 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2012'
+    source_url: https://archive-ouverte.unige.ch/unige:47405
+- id: paper_smith2017_faa_primer
+  type: paper
+  name: 'Assessing and conceptualizing frontal EEG asymmetry: An updated primer on
+    recording, processing, analyzing, and interpreting frontal alpha asymmetry'
+  aliases:
+  - 'Assessing and conceptualizing frontal EEG asymmetry: An updated primer on recording,
+    processing, analyzing, and interpreting frontal alpha asymmetry'
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_smith2017_faa_primer#Abstract
+  attrs:
+    fulltext_available: true
+    source_format: html
+    year: '2017'
+    source_url: https://pmc.ncbi.nlm.nih.gov/articles/PMC6449497/
+- id: paper_mullen2015
+  type: paper
+  name: Real-Time Neuroimaging and Cognitive Monitoring Using Wearable Dry EEG
+  aliases:
+  - Real-Time Neuroimaging and Cognitive Monitoring Using Wearable Dry EEG
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_mullen2015#Abstract
+  attrs:
+    fulltext_available: true
+    source_format: html
+    year: '2015'
+    source_url: https://pmc.ncbi.nlm.nih.gov/articles/PMC4710679/
+- id: paper_duan2013
+  type: paper
+  name: Differential Entropy Feature for EEG-based Emotion Classification
+  aliases:
+  - Differential Entropy Feature for EEG-based Emotion Classification
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_duan2013#第 1 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2013'
+    source_url: https://bcmi.sjtu.edu.cn/home/blu/
+- id: paper_shi2013
+  type: paper
+  name: Differential Entropy Feature for EEG-based Vigilance Estimation
+  aliases:
+  - Differential Entropy Feature for EEG-based Vigilance Estimation
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_shi2013#第 1 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2013'
+    source_url: https://bcmi.sjtu.edu.cn/home/blu/
+- id: paper_zhenglu2015
+  type: paper
+  name: Investigating Critical Frequency Bands and Channels for EEG-Based Emotion
+    Recognition with Deep Neural Networks
+  aliases:
+  - Investigating Critical Frequency Bands and Channels for EEG-Based Emotion Recognition
+    with Deep Neural Networks
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_zhenglu2015#第 1 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2015'
+    source_url: https://bcmi.sjtu.edu.cn/home/blu/
+- id: paper_pernet2018_cobidas_preprint
+  type: paper
+  name: Best Practices in Data Analysis and Sharing in Neuroimaging using MEEG
+  aliases:
+  - Best Practices in Data Analysis and Sharing in Neuroimaging using MEEG
+  summary: 原始资料已取得；范围和限制以实际原文为准。
+  refs:
+  - paper_pernet2018_cobidas_preprint#第 1 页
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    year: '2018'
+    source_url: https://osf.io/a8dhx/
+relations: []

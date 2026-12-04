@@ -16,8 +16,9 @@
 //	EEGAGENT_ADDR             default 127.0.0.1:8080
 //	EEGAGENT_RUN_TIMEOUT_MINUTES  default 30; per-message run limit
 //	EEGAGENT_MAX_TURNS        default 32
+//	EEGAGENT_COMPLETION_CHECKS  default 2; plan-closure/reference checks per run
 //	EEGAGENT_COMPACT_TOKENS   default 60000;  EEGAGENT_COMPACT_KEEP default 8
-//	EEGAGENT_ABLATION         comma list: shared_tools,focused_tools,no_skills,no_retrieval,no_requires,no_compat_context
+//	EEGAGENT_ABLATION         comma list: lean_harness,shared_tools,focused_tools,no_skills,no_retrieval,no_requires,no_compat_context,no_completion_check
 package main
 
 import (
@@ -164,21 +165,43 @@ func main() {
 	if ablation["no_requires"] {
 		hk.BeforeTool = hooks.VisibilityOnly(all)
 	}
+	if !ablation["no_completion_check"] {
+		hk.FinishTurn = hooks.PreprocessingCompletionCheck(storageDir, envInt("EEGAGENT_COMPLETION_CHECKS", 2))
+	}
+	var hiddenTools func(*agent.Session) map[string]bool
+	if ablation["lean_harness"] {
+		hiddenTools = hooks.HiddenModelTools
+	}
 	cfg := agent.Config{
-		LLM:      llmClient,
-		Executor: wc,
-		AllTools: all,
-		Skills:   sk,
+		HiddenTools: hiddenTools,
+		LLM:         llmClient,
+		Executor:    wc,
+		AllTools:    all,
+		Skills:      sk,
 		SystemFn: func(s *agent.Session) string {
-			return prompt.StaticPrefix(prompt.PrefixOptions{Skills: sk, Active: s.ActiveSkill, Mode: s.Mode, ToolDefs: all, Project: project})
+			var hidden map[string]bool
+			if ablation["lean_harness"] {
+				// Keep the system prompt prefix immutable when skills unlock tools mid-run (Codex insert-don't-modify policy).
+				hidden = hooks.StaticHiddenModelTools(s)
+			}
+			var activeForPrefix *skills.Skill
+			if ablation["focused_tools"] {
+				activeForPrefix = s.ActiveSkill
+			}
+			return prompt.StaticPrefix(prompt.PrefixOptions{Skills: sk, Active: activeForPrefix, Mode: s.Mode, ToolDefs: all, Project: project, Hidden: hidden})
 		},
 		FileCtxFn: func(s *agent.Session) string {
 			ms := s.Manifests
 			if ablation["no_compat_context"] {
 				ms = prompt.StripCompat(ms)
+			} else if ablation["lean_harness"] {
+				ms = prompt.CompactCompat(ms)
 			}
 			// Read the session's current workspace and its protocol on each request, including after a switch or file edit.
 			parts := []string{prompt.FileContextWithVision(ms, s.ImageObservations), prompt.WorkspaceContext(storageDir, s.WorkspaceID)}
+			if ablation["lean_harness"] && len(hooks.StaticHiddenModelTools(s)) > 0 && len(hooks.HiddenModelTools(s)) == 0 {
+				parts = append(parts, "<unlocked_tools>\n已动态解锁识别模型工具：check_model_compat、list_models、route_model、run_model、recognize_emotion（详见当前 function 定义）。\n</unlocked_tools>")
+			}
 			if rc := prompt.RuntimeContext(s.Artifacts, s.ScratchFiles); rc != "" {
 				parts = append(parts, rc)
 			}

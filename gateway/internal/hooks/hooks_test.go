@@ -240,3 +240,23 @@ func TestReadDocumentAndSearchCapturePersistentCitationExcerpts(t *testing.T) {
 		t.Fatal("failed read created evidence")
 	}
 }
+
+func TestPlanUpdatesNeedNoWorkerRegistration(t *testing.T) {
+	h := Build(map[string]contracts.ToolDefinition{}, t.TempDir(), nil)
+	if blocked, why := h.BeforeTool(context.Background(), &agent.Session{Mode: contracts.ModeReadonly}, agent.ToolCall{Name: "update_plan", Args: json.RawMessage(`{}`)}); blocked {
+		t.Fatalf("gateway plan tool was blocked: %s", why)
+	}
+}
+
+func TestEnglishMethodQuestionsRetrieveEvidenceWithoutCatchingRoutineRequests(t *testing.T) {
+	for _, question := range []string{"Why does the alpha peak shift with age?", "What is differential entropy in EEG?", "Which method is appropriate for ocular artifact removal?"} {
+		if !needsKnowledge(question) {
+			t.Errorf("English method question skipped retrieval: %s", question)
+		}
+	}
+	for _, request := range []string{"Rereference the EEG to average and plot the PSD", "Compute alpha power for O1 and O2", "Export the features as CSV"} {
+		if needsKnowledge(request) {
+			t.Errorf("routine English request triggered retrieval: %s", request)
+		}
+	}
+}

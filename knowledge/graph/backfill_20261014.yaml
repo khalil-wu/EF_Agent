@@ -1,0 +1,123 @@
+# 2026-10-14 原文补齐：CAMER 正式论文与基础模型/Agent-RAG 文献（实体登记，逐条 refs 指向已入库正文）
+entities:
+- id: paper_jiang2024_labram
+  type: paper
+  name: Large Brain Model for Learning Generic Representations with Tremendous EEG
+    Data in BCI
+  refs:
+  - paper_jiang2024_labram
+- id: paper_yang2023_biot
+  type: paper
+  name: 'BIOT: Cross-data Biosignal Learning in the Wild'
+  refs:
+  - paper_yang2023_biot
+- id: paper_kostas2021_bendr
+  type: paper
+  name: 'BENDR: Using Transformers and a Contrastive Self-Supervised Learning Task
+    to Learn From Massive Amounts of EEG Data'
+  refs:
+  - paper_kostas2021_bendr
+- id: paper_hear2025
+  type: paper
+  name: 'HEAR: An EEG Foundation Model with Heterogeneous Electrode Adaptive Representation'
+  aliases:
+  - 'HEAR: An EEG Foundation Model with Heterogeneous Electrode Adaptive Representation'
+  summary: 已取得并入库正文；使用时核对版本、页/章节与结论范围。
+  refs:
+  - paper_hear2025
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    version: arXiv 2510.12515v1
+    source_url: https://arxiv.org/abs/2510.12515
+- id: paper_luna2025
+  type: paper
+  name: 'LUNA: Efficient and Topology-Agnostic Foundation Model for EEG Signal Analysis'
+  aliases:
+  - 'LUNA: Efficient and Topology-Agnostic Foundation Model for EEG Signal Analysis'
+  summary: 已取得并入库正文；使用时核对版本、页/章节与结论范围。
+  refs:
+  - paper_luna2025
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    version: arXiv 2510.22257v1 (NeurIPS 2025 camera-ready)
+    source_url: https://arxiv.org/abs/2510.22257
+- id: paper_graphrag2024
+  type: paper
+  name: 'From Local to Global: A Graph RAG Approach to Query-Focused Summarization'
+  aliases:
+  - 'From Local to Global: A Graph RAG Approach to Query-Focused Summarization'
+  summary: 已取得并入库正文；使用时核对版本、页/章节与结论范围。
+  refs:
+  - paper_graphrag2024
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    version: arXiv 2404.16130v2
+    source_url: https://arxiv.org/abs/2404.16130
+- id: paper_lightrag2024
+  type: paper
+  name: 'LightRAG: Simple and Fast Retrieval-Augmented Generation'
+  aliases:
+  - 'LightRAG: Simple and Fast Retrieval-Augmented Generation'
+  summary: 已取得并入库正文；使用时核对版本、页/章节与结论范围。
+  refs:
+  - paper_lightrag2024
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    version: arXiv 2410.05779v3
+    source_url: https://arxiv.org/abs/2410.05779
+- id: paper_hipporag2_2025
+  type: paper
+  name: 'From RAG to Memory: Non-Parametric Continual Learning for Large Language Models'
+  aliases:
+  - 'From RAG to Memory: Non-Parametric Continual Learning for Large Language Models'
+  summary: 已取得并入库正文；使用时核对版本、页/章节与结论范围。
+  refs:
+  - paper_hipporag2_2025
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    version: arXiv 2502.14802v2 (ICML 2025)
+    source_url: https://arxiv.org/abs/2502.14802
+- id: paper_bgem3_2024
+  type: paper
+  name: 'BGE M3-Embedding: Multi-Lingual, Multi-Functionality, Multi-Granularity Text Embeddings Through Self-Knowledge Distillation'
+  aliases:
+  - 'BGE M3-Embedding: Multi-Lingual, Multi-Functionality, Multi-Granularity Text Embeddings Through Self-Knowledge Distillation'
+  summary: 已取得并入库正文；使用时核对版本、页/章节与结论范围。
+  refs:
+  - paper_bgem3_2024
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    version: arXiv 2402.03216v4
+    source_url: https://arxiv.org/abs/2402.03216
+- id: paper_brainagent2026
+  type: paper
+  name: 'BrainAgent: A Large Language Model-Driven Multi-Agent Framework for Autonomous Brain Signal Understanding'
+  aliases:
+  - 'BrainAgent: A Large Language Model-Driven Multi-Agent Framework for Autonomous Brain Signal Understanding'
+  summary: 已取得并入库正文；使用时核对版本、页/章节与结论范围。
+  refs:
+  - paper_brainagent2026
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    version: arXiv 2606.25400
+    source_url: https://arxiv.org/abs/2606.25400
+- id: paper_eegagent2026
+  type: paper
+  name: 'EEGAgent: A Unified Framework for Automated EEG Analysis Using Large Language Models'
+  aliases:
+  - 'EEGAgent: A Unified Framework for Automated EEG Analysis Using Large Language Models'
+  summary: 已取得并入库正文；使用时核对版本、页/章节与结论范围。
+  refs:
+  - paper_eegagent2026
+  attrs:
+    fulltext_available: true
+    source_format: pdf
+    version: AAAI-26 proceedings, vol. 40, pp. 18063-18071
+    source_url: https://ojs.aaai.org/index.php/AAAI/article/view/38867

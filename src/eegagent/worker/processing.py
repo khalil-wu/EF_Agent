@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from fractions import Fraction
 
 import numpy as np
@@ -17,9 +18,10 @@ from scipy import stats as spstats
 from eegagent.core.segment import WindowPolicy, plan_windows, _uniform_indices
 from eegagent.worker.signals import (amplitude_unit, amplitude_unit_source, analysis_context, analysis_from_geometry,
                                     events_for_source, resolve_channel_types, resolve_signal, signal_metadata, time_coordinates)
-from eegagent.worker.store import artifact_payload_path, load_artifact, make_artifact_id, resolve_inside_storage, save_artifact
+from eegagent.worker.store import artifact_payload_path, load_artifact, load_manifest, make_artifact_id, resolve_inside_storage, save_artifact, sha256_of_file
 
 VERSION = "1.3"
+PREPROCESS_VERSION = "1.5"
 FEATURE_VERSION = "1.6"
 
 BANDS = {
@@ -104,6 +106,7 @@ def preprocess(source_id: str, steps: list[dict]) -> dict:
                 raise ValueError(f"pick_channels：没有匹配的通道 {st.get('channels')}")
             data, names, types = data[idx], [names[i] for i in idx], [types[i] for i in idx]
             applied.append("pick_channels")
+            setting["channels"] = list(names)
         elif op == "rereference":
             method = {"average": "car", "avg": "car", "common_average": "car"}.get(st.get("method", "car"), st.get("method", "car"))
             if method not in ("car", "channel"):
@@ -122,6 +125,7 @@ def preprocess(source_id: str, steps: list[dict]) -> dict:
                     raise ValueError(f"rereference：参考通道 {st.get('channel')} 不存在") from exc
                 data[eeg] = data[eeg] - data[j : j + 1]
                 applied.append(f"rereference_{ref}")
+            setting["method"] = method
         elif op == "notch":
             f0 = float(st.get("freq", 50))
             q = float(st.get("q", 30))
@@ -139,7 +143,12 @@ def preprocess(source_id: str, steps: list[dict]) -> dict:
             order = int(st.get("order", 4))
             method = st.get("method", "iir")
             if method not in ("iir", "fir"):
-                raise ValueError(f"未知滤波方法：{method}；可用 iir 或 fir")
+                raise ValueError(f"未知滤波方法：{method}；零相位 Butterworth 使用 method='iir'（默认），"
+                                 "由 scipy butter + sosfiltfilt 实现，阶数用 order 指定；"
+                                 "method='fir' 是不同的窗函数 FIR 算法，不能替代用户指定的 Butterworth")
+            if method == "fir" and "order" in st:
+                raise ValueError("FIR 不接受 order：当前实现使用自动长度的窗函数滤波器。"
+                                 "需要指定阶数的零相位 Butterworth 请用 method='iir' 和 order；不能静默改成 FIR")
             if hi >= sr / 2:
                 hi = sr / 2 - 0.5
                 notes.append(f"带通上限超过 Nyquist，已降到 {hi} Hz")
@@ -232,15 +241,24 @@ def preprocess(source_id: str, steps: list[dict]) -> dict:
                 rng = np.where(mx - mn == 0, 1.0, mx - mn)
                 data[volt] = (x - mn) / rng
             applied.append(f"normalize_{method}")
+            setting["method"] = method
         else:
             raise ValueError(f"未知预处理步骤 op={op}")
         effective.append(setting)
 
-    art_id = make_artifact_id("preprocess", VERSION, {"source": source_id, "steps": steps})
+    art_id = make_artifact_id("preprocess", PREPROCESS_VERSION, {"source": source_id, "steps": steps})
     record = save_signal(art_id, data, sr, names, types, source_manifest_ids=src_manifests,
                          parents=[source_id] if source_id.startswith("art_") else [], steps=prov + applied,
                          summary={"steps": applied, "notes": notes, "processing_settings": effective}, params={"source": source_id, "steps": steps},
-                         created_by=f"preprocess@{VERSION}", signal_kind=geometry["kind"], segments=segments, events=events)
+                         created_by=f"preprocess@{PREPROCESS_VERSION}", signal_kind=geometry["kind"], segments=segments, events=events)
+    with open(record["uri"], "rb") as saved_file:
+        saved = np.load(saved_file, allow_pickle=False)
+    record["summary"]["saved_signal_checks"] = {
+        "shape": list(saved.shape), "shape_matches": saved.shape == data.shape,
+        "finite": bool(np.isfinite(saved).all()), "dtype": str(saved.dtype),
+        "sha256": sha256_of_file(artifact_payload_path(art_id, "npy")),
+    }
+    save_artifact(record)
     return {"status": "ok", "artifact": _public(record), "summary": record["summary"]}
 
 
@@ -316,11 +334,58 @@ def load_windows(windows_id: str):
 
 # ================================================================ features
 
-def _welch(seg: np.ndarray, sr: float, nper: int | None = None):
+WELCH_WINDOWS = ("hamming", "hann", "blackman", "boxcar")
+_BAND_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,23}$")
+
+
+def _welch(seg: np.ndarray, sr: float, nper: int | None = None, noverlap: int | None = None, window: str = "hamming"):
     nper = nper or int(min(seg.shape[1], max(64, 2 * sr)))
-    freqs, psd = sps.welch(seg, fs=sr, nperseg=nper, noverlap=nper // 2, nfft=nper, axis=1,
-                          window="hamming", detrend="constant", scaling="density", average="mean")
+    noverlap = nper // 2 if noverlap is None else noverlap
+    freqs, psd = sps.welch(seg, fs=sr, nperseg=nper, noverlap=noverlap, nfft=nper, axis=1,
+                          window=window, detrend="constant", scaling="density", average="mean")
     return freqs, psd
+
+
+def _custom_band_map(custom_bands) -> dict[str, tuple[float, float]]:
+    """User-specified bands are used exactly as written; invalid definitions fail instead of falling back."""
+    if not isinstance(custom_bands, dict) or not 1 <= len(custom_bands) <= 10:
+        raise ValueError("custom_bands 需要 1–10 个频带，例如 {\"alpha\": [8, 12]}")
+    bands = {}
+    for name, edges in custom_bands.items():
+        if not isinstance(name, str) or not _BAND_NAME.match(name):
+            raise ValueError(f"频带名 {name!r} 只能包含字母、数字和下划线，并以字母开头")
+        if not isinstance(edges, (list, tuple)) or len(edges) != 2:
+            raise ValueError(f"频带 {name} 需要 [下限, 上限] 两个数值")
+        low, high = (float(edge) for edge in edges)
+        if not (math.isfinite(low) and math.isfinite(high) and 0 <= low < high):
+            raise ValueError(f"频带 {name} 的范围无效：{list(edges)}")
+        bands[name] = (low, high)
+    return bands
+
+
+def _welch_settings(welch, sr: float, max_samples: int) -> tuple[int, int, str, str]:
+    """Return nperseg, noverlap, window and whether the values were requested or the documented default."""
+    if welch is None:
+        nper = int(min(max(64, 2 * sr), max_samples))
+        return nper, nper // 2, "hamming", "default"
+    if not isinstance(welch, dict):
+        raise ValueError("welch 需要对象，例如 {\"segment_s\": 2, \"overlap\": 0.5, \"window\": \"hamming\"}")
+    unknown = set(welch) - {"segment_s", "overlap", "window"}
+    if unknown:
+        raise ValueError(f"welch 不支持参数 {sorted(unknown)}；可用 segment_s、overlap、window")
+    segment_s = float(welch.get("segment_s", min(max(64, 2 * sr), max_samples) / sr))
+    overlap = float(welch.get("overlap", 0.5))
+    window = welch.get("window", "hamming")
+    if window not in WELCH_WINDOWS:
+        raise ValueError(f"welch.window 需要是 {', '.join(WELCH_WINDOWS)} 之一")
+    if not (math.isfinite(overlap) and 0 <= overlap < 1):
+        raise ValueError("welch.overlap 需要在 [0, 1) 内，表示相邻子段重叠比例")
+    nper = int(round(segment_s * sr))
+    if not math.isfinite(segment_s) or nper < 8:
+        raise ValueError(f"welch.segment_s={segment_s:g} 在 {sr:g} Hz 下不足 8 个采样点")
+    if nper > max_samples:
+        raise ValueError(f"welch.segment_s={segment_s:g} s 超过分析窗口长度 {max_samples / sr:g} s；请缩短子段或加长窗口")
+    return nper, min(int(nper * overlap), nper - 1), window, "requested"
 
 
 def welch_by_segments(data: np.ndarray, sr: float, segments: list[dict], start_sample: int = 0,
@@ -355,20 +420,29 @@ def _bandpower(freqs, psd, band):
     return integrate(psd[:, m], freqs[m], axis=1)
 
 
-def _de_filtfilt(seg: np.ndarray, sr: float, band, order=3):
+def _de_log(var: np.ndarray, log_base: str = "2") -> np.ndarray:
+    scaled = 2 * math.pi * math.e * np.maximum(var, 1e-12)
+    if log_base == "e":
+        return 0.5 * np.log(scaled)
+    if log_base == "10":
+        return 0.5 * np.log10(scaled)
+    return 0.5 * np.log2(scaled)
+
+
+def _de_filtfilt(seg: np.ndarray, sr: float, band, order=3, ddof: int = 1, log_base: str = "2"):
     lo, hi = band
     sos = sps.butter(order, [lo, hi], btype="bandpass", fs=sr, output="sos")
     x = sps.sosfiltfilt(sos, seg, axis=1)
-    var = x.var(axis=1, ddof=1)
-    return 0.5 * np.log2(2 * math.pi * math.e * np.maximum(var, 1e-12))
+    var = x.var(axis=1, ddof=ddof)
+    return _de_log(var, log_base)
 
 
-def _de_lfilter(seg: np.ndarray, sr: float, band, order=5):
+def _de_lfilter(seg: np.ndarray, sr: float, band, order=5, ddof: int = 0, log_base: str = "2"):
     lo, hi = band
     b, a = sps.butter(order, [lo, hi], btype="bandpass", fs=sr)
     x = sps.lfilter(b, a, seg, axis=1)
-    var = x.var(axis=1, ddof=0)
-    return 0.5 * np.log2(2 * math.pi * math.e * np.maximum(var, 1e-12))
+    var = x.var(axis=1, ddof=ddof)
+    return _de_log(var, log_base)
 
 
 def _hjorth(seg: np.ndarray):
@@ -380,7 +454,48 @@ def _hjorth(seg: np.ndarray):
     return np.stack([act, mob, comp], axis=1)
 
 
-def extract_features(windows_id: str, features: list[str], bands: str = "standard", de_method: str = "libeer_filtfilt") -> dict:
+_BANDPASS_STEP_RE = re.compile(r"^bandpass_([0-9]+(?:\.[0-9]+)?)_([0-9]+(?:\.[0-9]+)?)(?:_fir)?$")
+
+
+def _confirmed_passband_limits(src_manifests: list[str], prov: list[str]) -> tuple[float | None, float | None]:
+    low_lim: float | None = None
+    high_lim: float | None = None
+    for st in prov:
+        m = _BANDPASS_STEP_RE.match(st)
+        if m:
+            lo, hi = float(m.group(1)), float(m.group(2))
+            low_lim = lo if low_lim is None else max(low_lim, lo)
+            high_lim = hi if high_lim is None else min(high_lim, hi)
+    for mid in src_manifests or ():
+        try:
+            manifest = load_manifest(mid)
+        except Exception:
+            continue
+        prep = (manifest.get("metadata_evidence") or {}).get("preprocessing") or {}
+        if prep.get("source") not in ("file_header", "user_confirmed"):
+            continue
+        val = prep.get("value")
+        if val == "deap_official_preprocessed":
+            low_lim = 4.0 if low_lim is None else max(low_lim, 4.0)
+            high_lim = 45.0 if high_lim is None else min(high_lim, 45.0)
+        elif isinstance(val, dict):
+            bp = val.get("bandpass_hz")
+            if isinstance(bp, list) and len(bp) == 2:
+                low_lim = float(bp[0]) if low_lim is None else max(low_lim, float(bp[0]))
+                high_lim = float(bp[1]) if high_lim is None else min(high_lim, float(bp[1]))
+            if isinstance(val.get("highpass_hz"), (int, float)):
+                hp = float(val["highpass_hz"])
+                low_lim = hp if low_lim is None else max(low_lim, hp)
+            if isinstance(val.get("lowpass_hz"), (int, float)):
+                lp = float(val["lowpass_hz"])
+                high_lim = lp if high_lim is None else min(high_lim, lp)
+    return low_lim, high_lim
+
+
+def extract_features(windows_id: str, features: list[str], bands: str = "standard", de_method: str = "libeer_filtfilt",
+                     custom_bands: dict | None = None, welch: dict | None = None,
+                     de_log_base: str = "2", de_ddof: int | None = None, de_order: int | None = None,
+                     de_filter_scope: str = "window") -> dict:
     rec_w, payload, data, sr, names, prov, src = load_windows(windows_id)
     types = resolve_channel_types(payload["source"], names)
     eeg_indices = [i for i, kind in enumerate(types) if kind == "eeg"]
@@ -392,17 +507,33 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
         prov = prov + ["pick_eeg"]
     if "de" in features and de_method not in ("libeer_filtfilt", "torcheeg_var"):
         raise ValueError(f"未知 DE 方法：{de_method}")
+    if "de" in features and de_log_base not in ("2", "e", "10"):
+        raise ValueError("de_log_base 需要是 '2'（bit）、'e'（nat）或 '10'")
+    if "de" in features and de_ddof is not None and de_ddof not in (0, 1):
+        raise ValueError("de_ddof 需要是 0 或 1")
+    if "de" in features and de_order is not None and (not isinstance(de_order, int) or de_order < 1):
+        raise ValueError("de_order 需要是正整数")
+    if "de" in features and de_filter_scope not in ("window", "continuous"):
+        raise ValueError("de_filter_scope 需要是 'window' 或 'continuous'")
+    effective_de_ddof = (0 if de_method == "torcheeg_var" else 1) if de_ddof is None else int(de_ddof)
+    effective_de_order = (5 if de_method == "torcheeg_var" else 3) if de_order is None else int(de_order)
+    de_unit_name = {"2": "bit", "e": "nat", "10": "hartley"}.get(de_log_base, "bit")
     if bands not in BANDS:
         raise ValueError(f"未知频带定义：{bands}")
     if not features:
         raise ValueError("至少选择一种特征")
-    band_map = BANDS[bands]
+    custom = _custom_band_map(custom_bands) if custom_bands is not None else None
+    if custom is not None and "de" in features and de_method == "torcheeg_var":
+        raise ValueError("torcheeg_var 的 DE 使用固定四频带；自定义频带请选 de_method=libeer_filtfilt")
+    if custom is not None and "asymmetry" in features and "alpha" not in custom:
+        raise ValueError("asymmetry 按 alpha 频带计算；custom_bands 需要包含名为 alpha 的频带")
+    band_map = custom if custom is not None else BANDS[bands]
     unavailable_bands = {name: list(band) for name, band in band_map.items() if band[1] >= sr / 2}
     band_map = {name: band for name, band in band_map.items() if name not in unavailable_bands}
     if not band_map and set(features) & {"bandpower", "band_stats", "asymmetry"}:
         raise ValueError(f"采样率 {sr:g} Hz 无法完整覆盖所选频带")
     band_names = list(band_map)
-    de_bands = BANDS["torcheeg_4band"] if de_method == "torcheeg_var" else BANDS[bands]
+    de_bands = BANDS["torcheeg_4band"] if de_method == "torcheeg_var" else (custom if custom is not None else BANDS[bands])
     unavailable_de_bands = {name: list(band) for name, band in de_bands.items() if band[1] >= sr / 2} if "de" in features else {}
     de_bands = {name: band for name, band in de_bands.items() if band[1] < sr / 2}
     de_band_names = list(de_bands)
@@ -419,7 +550,8 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
     psd_sum = None
     freqs_ref = None
     W, C = len(wins), data.shape[0]
-    nper = int(min(max(64, 2 * sr), min(w["end_sample"] - w["start_sample"] + w.get("pad_right_samples", 0) for w in wins)))
+    shortest = min(w["end_sample"] - w["start_sample"] + w.get("pad_right_samples", 0) for w in wins)
+    nper, noverlap, welch_window, welch_source = _welch_settings(welch, sr, shortest)
     need_psd = any(f in features for f in ("psd", "bandpower", "spectral_entropy", "asymmetry"))
     if need_psd:
         out["bandpower"] = np.full((W, C, len(band_names)), np.nan)
@@ -437,6 +569,26 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
         if name in features:
             out[name] = np.empty((W, C, 1))
 
+    continuous_de_filtered: dict[str, np.ndarray] = {}
+    if "de" in features and de_filter_scope == "continuous":
+        src_meta = signal_metadata(payload["source"])
+        src_segments = src_meta.get("segments") or [{"start_sample": 0, "end_sample": data.shape[1]}]
+        for b in de_band_names:
+            lo, hi = de_bands[b]
+            filtered_full = np.full_like(data, np.nan, dtype=float)
+            for seg_info in src_segments:
+                sa, sb = int(seg_info["start_sample"]), int(seg_info["end_sample"])
+                if sb - sa < 8:
+                    continue
+                chunk = data[:, sa:sb].astype(float)
+                if de_method == "torcheeg_var":
+                    ba_b, ba_a = sps.butter(effective_de_order, [lo, hi], btype="bandpass", fs=sr)
+                    filtered_full[:, sa:sb] = sps.lfilter(ba_b, ba_a, chunk, axis=1)
+                else:
+                    sos = sps.butter(effective_de_order, [lo, hi], btype="bandpass", fs=sr, output="sos")
+                    filtered_full[:, sa:sb] = sps.sosfiltfilt(sos, chunk, axis=1)
+            continuous_de_filtered[b] = filtered_full
+
     for wi, w in enumerate(wins):
         seg = data[:, w["start_sample"]:w["end_sample"]]
         if seg.shape[1] < 8:
@@ -445,7 +597,7 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
         if w.get("pad_right_samples"):
             seg = np.pad(seg, ((0, 0), (0, w["pad_right_samples"])))
         if need_psd:
-            freqs, psd = _welch(seg, sr, nper)
+            freqs, psd = _welch(seg, sr, nper, noverlap, welch_window)
             if psd_sum is None:
                 psd_sum, freqs_ref = np.zeros_like(psd), freqs
             psd_sum += psd
@@ -456,9 +608,17 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
                 p = psd[:, m] / np.maximum(psd[:, m].sum(axis=1, keepdims=True), 1e-12)
                 out["spectral_entropy"][wi, :, 0] = -(p * np.log2(np.maximum(p, 1e-12))).sum(axis=1) / math.log2(max(p.shape[1], 2))
         if "de" in features:
-            fn = _de_lfilter if de_method == "torcheeg_var" else _de_filtfilt
-            for bi, b in enumerate(de_band_names):
-                out["de"][wi, :, bi] = fn(seg, sr, de_bands[b])
+            if de_filter_scope == "continuous":
+                for bi, b in enumerate(de_band_names):
+                    fseg = continuous_de_filtered[b][:, w["start_sample"]:w["end_sample"]]
+                    if w.get("pad_right_samples"):
+                        fseg = np.pad(fseg - np.nanmean(fseg, axis=1, keepdims=True), ((0, 0), (0, w["pad_right_samples"])))
+                    var = fseg.var(axis=1, ddof=effective_de_ddof)
+                    out["de"][wi, :, bi] = _de_log(var, de_log_base)
+            else:
+                fn = _de_lfilter if de_method == "torcheeg_var" else _de_filtfilt
+                for bi, b in enumerate(de_band_names):
+                    out["de"][wi, :, bi] = fn(seg, sr, de_bands[b], order=effective_de_order, ddof=effective_de_ddof, log_base=de_log_base)
         if "hjorth" in features:
             out["hjorth"][wi] = _hjorth(seg)
         if "band_stats" in features:
@@ -495,7 +655,21 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
             asym = np.stack(vals, axis=1)  # [W, pairs]
 
     # ---- persist
-    art_id = make_artifact_id("extract_features", FEATURE_VERSION, {"windows": windows_id, "features": sorted(features), "bands": bands, "de_method": de_method})
+    requested = {}
+    if custom is not None:
+        requested["custom_bands"] = {name: list(edges) for name, edges in custom.items()}
+    if welch_source == "requested":
+        requested["welch"] = {"segment_s": nper / sr, "overlap": noverlap / nper, "window": welch_window}
+    if "de" in features:
+        if de_log_base != "2":
+            requested["de_log_base"] = de_log_base
+        if de_ddof is not None:
+            requested["de_ddof"] = effective_de_ddof
+        if de_order is not None:
+            requested["de_order"] = effective_de_order
+        if de_filter_scope != "window":
+            requested["de_filter_scope"] = de_filter_scope
+    art_id = make_artifact_id("extract_features", FEATURE_VERSION, {"windows": windows_id, "features": sorted(features), "bands": bands, "de_method": de_method, **requested})
     path = artifact_payload_path(art_id, "npz")
     arrays = {k: v for k, v in out.items()}
     if asym is not None:
@@ -512,13 +686,14 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
                        "spectral_entropy": ["spectral_entropy"], "rms": ["rms"],
                        "line_length": ["line_length"], "zero_crossing_rate": ["zero_crossing_rate"]}
     summary: dict = {"n_windows": W, "n_channels": C, "bands": {b: list(band_map[b]) for b in band_names},
+                     "band_definition": "custom" if custom is not None else bands,
                      "band_names": band_names, "feature_components": {k: v for k, v in component_names.items() if k in arrays},
                      "feature_units": {"rms": amplitude_unit(prov), "line_length": amplitude_unit(prov) + "/sample", "zero_crossing_rate": "Hz"},
                      "features": list(arrays.keys()), "channel_names": names, "windows_id": windows_id,
                      "amplitude_unit": amplitude_unit(prov), "power_unit": amplitude_unit(prov) + "²",
                      "amplitude_unit_source": amplitude_unit_source(prov),
                      "amplitude_unit_estimated": amplitude_unit_source(prov) in ("inferred", "format_assumption")}
-    summary["feature_units"].update(bandpower=amplitude_unit(prov) + "²", de="bit", connectivity="1",
+    summary["feature_units"].update(bandpower=amplitude_unit(prov) + "²", de=de_unit_name, connectivity="1",
                                     spectral_entropy="1", asymmetry="1")
     summary["feature_component_units"] = {
         "hjorth": [amplitude_unit(prov) + "²", "per_sample", "1"],
@@ -532,9 +707,10 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
                 "outer_windows": payload.get("window_support", rec_w.get("summary", {}))}
     settings = {key: value for key, value in settings.items() if key in out or key in ("input_centering", "outer_windows")}
     if need_psd:
-        settings["welch"] = {"window": "hamming", "nperseg": nper, "segment_s": nper / sr,
-                              "noverlap": nper // 2, "overlap_s": (nper // 2) / sr, "nfft": nper,
-                              "detrend": "constant", "scaling": "density", "average": "mean", "one_sided": True}
+        settings["welch"] = {"window": welch_window, "nperseg": nper, "segment_s": nper / sr,
+                              "noverlap": noverlap, "overlap_s": noverlap / sr, "nfft": nper,
+                              "detrend": "constant", "scaling": "density", "average": "mean", "one_sided": True,
+                              "source": welch_source}
     summary["measurement_settings"] = settings
     if excluded:
         summary["excluded_non_eeg_channels"] = excluded
@@ -543,6 +719,21 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
     if unavailable_bands:
         summary["unavailable_bands"] = unavailable_bands
         summary["notes"] = [f"采样率 {sr:g} Hz 下未计算的频带：{', '.join(unavailable_bands)}"]
+    low_lim, high_lim = _confirmed_passband_limits(src, prov)
+    if low_lim is not None or high_lim is not None:
+        eval_bands = dict(band_map)
+        if "de" in out:
+            eval_bands.update(de_bands)
+        attenuated = {
+            b: list(edges) for b, edges in eval_bands.items()
+            if (low_lim is not None and edges[1] <= low_lim) or (high_lim is not None and edges[0] >= high_lim)
+        }
+        if attenuated:
+            summary["prior_filter_attenuated_bands"] = attenuated
+            lim_desc = f"{low_lim:g}–{high_lim:g} Hz" if (low_lim is not None and high_lim is not None) else (f"≥{low_lim:g} Hz" if low_lim is not None else f"≤{high_lim:g} Hz")
+            summary.setdefault("notes", []).append(
+                f"源信号已存在不可逆通带限制（{lim_desc}），以下频带完全位于阻带内，数值仅为滤波器残余响应而非真实脑电节律：{', '.join(attenuated)}"
+            )
     if "bandpower" in out:
         mean_bp = np.nanmean(out["bandpower"], axis=(0, 1))
         tot = np.nansum(mean_bp)
@@ -567,14 +758,15 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
         if unavailable_de_bands:
             summary["unavailable_de_bands"] = unavailable_de_bands
         summary["de_method"] = de_method
-        summary["de_log_base"] = 2
-        summary["de_unit"] = "bit"
-        summary["de_variance_ddof"] = 0 if de_method == "torcheeg_var" else 1
+        summary["de_log_base"] = 2 if de_log_base == "2" else (10 if de_log_base == "10" else "e")
+        summary["de_unit"] = de_unit_name
+        summary["de_variance_ddof"] = effective_de_ddof
         summary["de_input_amplitude_unit"] = amplitude_unit(prov)
         summary["de_scale_note"] = "差分熵采用当前信号的幅值单位"
-        summary["de_filter"] = {"family": "butterworth", "order": 5 if de_method == "torcheeg_var" else 3,
+        summary["de_filter"] = {"family": "butterworth", "order": effective_de_order,
                                 "implementation": "lfilter" if de_method == "torcheeg_var" else "sosfiltfilt",
-                                "scope": "within each observed window", "input_centering": "window mean"}
+                                "scope": "continuous segments before slicing" if de_filter_scope == "continuous" else "within each observed window",
+                                "input_centering": "continuous segment" if de_filter_scope == "continuous" else "window mean"}
     if "hjorth" in out:
         h = np.nanmean(out["hjorth"], axis=(0, 1))
         summary["mean_hjorth"] = {"activity": round(float(h[0]), 4), "mobility": round(float(h[1]), 4), "complexity": round(float(h[2]), 4)}
@@ -613,7 +805,7 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
         "signal": geometry, "analysis": context,
         "summary": summary,
         "provenance": {"created_by": f"extract_features@{FEATURE_VERSION}",
-                       "params": {"windows": windows_id, "features": features, "bands": bands, "de_method": de_method},
+                       "params": {"windows": windows_id, "features": features, "bands": bands, "de_method": de_method, **requested},
                        "steps": prov + ["features_" + "+".join(sorted(features))]},
     })
     return {"status": "ok", "artifact": _public(record), "summary": summary}

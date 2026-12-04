@@ -21,10 +21,10 @@ func parseAblations(value string) (map[string]bool, error) {
 		case "no_compat":
 			name = "no_compat_context"
 		case "no_reflect":
-			return nil, fmt.Errorf("no_reflect is not an experimental condition: the default runtime has no reflection hook")
+			return nil, fmt.Errorf("no_reflect is not an experimental condition: the runtime has no general reflection stage; use no_completion_check to disable the plan-closure and reference check")
 		}
 		switch name {
-		case "shared_tools", "focused_tools", "no_skills", "no_retrieval", "no_requires", "no_compat_context":
+		case "lean_harness", "shared_tools", "focused_tools", "no_skills", "no_retrieval", "no_requires", "no_compat_context", "no_completion_check":
 			modes[name] = true
 		default:
 			return nil, fmt.Errorf("unknown EEGAGENT_ABLATION condition: %s", name)

@@ -11,6 +11,13 @@ def test_missing_tool_and_missing_argument_are_different():
     assert json.loads(missing.body)["error"]["code"] == "missing_argument"
 
 
+def test_missing_record_identifier_is_an_actionable_correction():
+    result = worker_app.call_tool("analyze_signal", worker_app.ToolCall(args={"eeg_metadata": {"channel_names": ["F3"]}, "end_s": 12}))
+    message = json.loads(result.body)["error"]["message"]
+    assert result.status_code == 400
+    assert "manifest_id" in message and "path" in message and "eeg_metadata" in message
+
+
 def test_health_exposes_broken_knowledge_index(monkeypatch):
     def broken_index():
         raise ValueError("invalid index")

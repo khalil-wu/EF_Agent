@@ -120,3 +120,18 @@ func TestWorkspaceSurvivesRestartAndLegacyMetadataMigration(t *testing.T) {
 		t.Fatalf("migrated index was not persisted: %+v %v", list, err)
 	}
 }
+
+func TestWorkPlanSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	s := &agent.Session{ID: "ses_aaaabbbb1111", Plan: []agent.PlanStep{{Step: "导出 CSV", Status: "blocked", Note: "目标目录不可写"}}}
+	if err := Save(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(dir, s.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Plan) != 1 || loaded.Plan[0] != s.Plan[0] {
+		t.Fatalf("plan changed across restart: %+v", loaded.Plan)
+	}
+}

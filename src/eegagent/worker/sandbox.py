@@ -78,6 +78,65 @@ def _next_index(scratch: Path) -> int:
     return n + 1
 
 
+def inspect_payload_file(path: Path) -> dict | None:
+    """Deterministic physical check of a saved table or array so the agent sees row counts, columns, shapes, and NaN/Inf before finishing."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    suffix = path.suffix.lower()
+    if size == 0:
+        return {"size_bytes": 0, "empty_file": True}
+    if suffix in (".csv", ".tsv"):
+        import csv
+        delim = "\t" if suffix == ".tsv" else ","
+        try:
+            with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                reader = csv.reader(fh, delimiter=delim)
+                header = next(reader, None)
+                if header is None:
+                    return {"size_bytes": size, "rows": 0, "columns": []}
+                rows = 0
+                bad_cells = 0
+                first_row = None
+                last_row = None
+                for row in reader:
+                    rows += 1
+                    if first_row is None:
+                        first_row = row[:8]
+                    last_row = row[:8]
+                    for cell in row:
+                        low = cell.strip().lower()
+                        if low in ("nan", "inf", "-inf", "+inf"):
+                            bad_cells += 1
+                info: dict = {"rows": rows, "columns": header[:24], "non_finite_cells": bad_cells, "finite": bad_cells == 0}
+                if first_row is not None:
+                    info["first_row_preview"] = first_row
+                if rows > 1 and last_row is not None:
+                    info["last_row_preview"] = last_row
+                return info
+        except Exception:  # noqa: BLE001
+            return {"size_bytes": size}
+    if suffix in (".npy", ".npz"):
+        import numpy as np
+        try:
+            loaded = np.load(path, allow_pickle=False)
+            if isinstance(loaded, np.ndarray):
+                finite = bool(np.isfinite(loaded).all()) if np.issubdtype(loaded.dtype, np.number) else True
+                return {"shape": list(loaded.shape), "dtype": str(loaded.dtype), "finite": finite}
+            shapes = {}
+            all_finite = True
+            for key in loaded.files[:16]:
+                arr = loaded[key]
+                shapes[key] = list(arr.shape)
+                if np.issubdtype(arr.dtype, np.number) and not bool(np.isfinite(arr).all()):
+                    all_finite = False
+            return {"arrays": shapes, "finite": all_finite}
+        except Exception:  # noqa: BLE001
+            return {"size_bytes": size}
+    return None
+
+
 def _deliver_files(result: dict, files: list[str], scratch: Path, session_id: str, run_id: str, code_sha: str) -> list[dict]:
     """Register real script outputs so ordinary file writes have the same delivery path as eeg.save_* outputs."""
     artifacts = list(result.get("artifacts", []))
@@ -97,9 +156,13 @@ def _deliver_files(result: dict, files: list[str], scratch: Path, session_id: st
                                                                      "code_sha": code_sha, "path": relative})
         target = artifact_payload_path(identifier, source.suffix)
         shutil.copyfile(source, target)
+        summary_meta: dict = {"title": source.name, "format": source.suffix[1:].lower(), "source_path": relative}
+        inspection = inspect_payload_file(target)
+        if inspection is not None:
+            summary_meta["inspection"] = inspection
         record = save_artifact({"artifact_id": identifier, "kind": kind, "uri": str(target), "media_type": media,
                                 "source_manifest_ids": manifests, "parent_artifact_ids": parents,
-                                "summary": {"title": source.name, "format": source.suffix[1:].lower(), "source_path": relative},
+                                "summary": summary_meta,
                                 "provenance": {"created_by": f"run_python@{VERSION}",
                                                "params": {"session_id": session_id, "run_id": run_id, "code_sha": code_sha,
                                                           "path": relative}, "steps": ["script", "save_script_file"]}})

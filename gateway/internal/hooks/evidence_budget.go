@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	"eegagent/gateway/internal/artifacts"
@@ -240,8 +241,14 @@ func budgetToolResult(result json.RawMessage, limit int) json.RawMessage {
 		keep["artifacts"], _ = json.Marshal(list)
 	}
 	for _, key := range []string{"summary", "stdout"} {
-		if value, exists := full[key]; exists && len(value) < 6000 {
-			keep[key] = value
+		if value, exists := full[key]; exists {
+			if len(value) < 6000 {
+				keep[key] = value
+			} else if key == "stdout" {
+				if clipped := truncateStdoutHeadTail(value, 800, 2200); len(clipped) > 0 {
+					keep[key] = clipped
+				}
+			}
 		}
 	}
 	var rows []json.RawMessage
@@ -308,4 +315,22 @@ func budgetToolResult(result json.RawMessage, limit int) json.RawMessage {
 		body = encode()
 	}
 	return body
+}
+
+// truncateStdoutHeadTail keeps both the opening context and the final summary/assertion lines of a large script stdout
+// (Codex / Claude Code middle-truncation pattern) instead of dropping stdout completely when it exceeds 6 KB.
+func truncateStdoutHeadTail(raw json.RawMessage, headBytes, tailBytes int) json.RawMessage {
+	var text string
+	if json.Unmarshal(raw, &text) != nil || len(text) <= headBytes+tailBytes+120 {
+		return nil
+	}
+	head := strings.ToValidUTF8(text[:headBytes], "")
+	tail := strings.ToValidUTF8(text[len(text)-tailBytes:], "")
+	omitted := len(text) - len(head) - len(tail)
+	merged := head + "\n... [中间省略 " + strconv.Itoa(omitted) + " 字节，完整输出已落盘至 full_output_path] ...\n" + tail
+	encoded, err := json.Marshal(merged)
+	if err != nil {
+		return nil
+	}
+	return encoded
 }

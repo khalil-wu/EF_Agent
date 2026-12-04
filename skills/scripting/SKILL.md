@@ -5,17 +5,27 @@ modalities: [eeg, document]
 allowed-tools: [run_python, read_artifact, read_file, workspace_files, write_file, edit_file, export, save_to_workspace]
 ---
 
-# Python 分析与批处理
+# Python 精确计算与批处理
 
-## 默认工作流
+## 核心工作流与内联 API 速查（无需额外调用 read_skill 读二级文档即可直接使用）
 
-先读已有 manifest/产物，用最短脚本完成数据读取、计算与保存，再汇总输出；批量时在文件/试次边界记录成功或失败。用 eeg.call 复用工具，不重写滤波、DE、绘图与导出。只有用户所需算法超出现有工具时才写对应计算。
+沙盒已预加载 `eeg` 对象，且当前目录写出的 `.csv/.tsv/.json/.md/.png` 会自动登记为产物并附带 `inspection`（行数、列名、有限值检验）：
 
-长脚本先用 write_file 分段保存纯 Python，再执行该文件的源码；stdout 只打印关键读数与产物 ID。这样工具参数不必携带整份长报告或大数组。
+```python
+# 1. 读取信号与元数据（自动保留单位与溯源）
+data, sr, ch_names = eeg.load_signal("sig_xxx")      # data: ndarray [n_channels, n_samples], float
+meta = eeg.manifest("sig_xxx")                       # 完整记录元数据（含 channel_types, metadata_evidence）
+raw = eeg.to_mne("sig_xxx")                          # MNE Raw 对象（单位已自动转为 V）
+feat = eeg.load_features("art_xxx")                  # {'arrays': {...}, 'summary': {...}, 'windows': [...]}
 
-信号使用 eeg.load_signal、特征使用 eeg.load_features、时间与单位使用对应 metadata/summary 读取接口；这些接口直接提供真实数组布局和窗口表。需要处理原始未知格式时先 inspect_record，而不是猜测 NPZ 字段、维度或广播关系。遇到索引/形状错误先读取相关 shape、数组键和 feature_components，修正数据理解后再运行。
+# 2. 保存结构化产物（返回真实 art_id 供正文引用）
+tbl_id = eeg.save_table(df_or_rows, {"n_windows": len(df_or_rows)}, name="alpha_windows")
+fig_id = eeg.save_figure(fig, {"peak_hz": 10.0}, title="O1/O2 功率谱")
+arr_id = eeg.save_artifact("features", {"alpha_power": arr}, {"unit": "uV^2"}, name="custom_features")
+```
 
-API、允许调用的工具、返回结构和批量示例按需 read_skill(name=scripting, reference=api.md)。当前 session 与 workspace 自动沿用，文件范围遵守用户引用、采集说明与排除清单。全文件任务读取完整文件集合及实际 trial_count，按试次执行并保留来源和时间坐标。
+- **何时直接写 SciPy/MNE/NumPy 计算**：凡是用户指定了精确数学公式（如特定对数底/自由度的特征、自定义滤波器/重采样参数、保留外周通道原值仅对 EEG 通道做平均参考、特定 FFT 栅格、跨通道相关性 Top-K 排序、连续超阈值区间合并、定制列名的 CSV 表格），**直接在脚本中用 NumPy/SciPy/MNE 编写透明精确代码**，并用 `assert np.isfinite(out).all()` 与 `print(out.shape)` 当场自检！
+- **多文件 / 多试次批量任务**：在单次 `run_python` 中循环遍历全部目标文件或 `trial_index`（可通过 `eeg.call("inspect_record", manifest_id=..., trial_index=i)` 或直接读取源容器），某项异常时记录文件名与错误并继续其余项，一次生成完整汇总表与统计图，避免在对话轮次间逐个试次往返。
 
 数据读取使用已有 manifest/artifact ID 或当前允许的工作区路径。脚本写 scratch，通过 eeg.save_* 保存图、表、信号与报告；用户要求落到工作区时用 save_to_workspace。用户要求保存或修改协议、脚本、文本结果时用 write_file/edit_file，写入内容围绕已授权目标。
 

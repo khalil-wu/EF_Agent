@@ -31,6 +31,9 @@ type Snapshot struct {
 	ImageObservations map[string]string          `json:"image_observations,omitempty"`
 	WorkspaceID       string                     `json:"workspace_id,omitempty"`
 	ActiveSkill       string                     `json:"active_skill"`
+	Plan              []agent.PlanStep           `json:"plan,omitempty"`
+	PreprocessRequest string                     `json:"preprocess_request,omitempty"`
+	Preprocessing     []*agent.PreprocessState   `json:"preprocessing,omitempty"`
 	Messages          []llm.Message              `json:"messages"`
 	ArchivedMessages  []llm.Message              `json:"archived_messages,omitempty"`
 	Manifests         []*contracts.Manifest      `json:"manifests"`
@@ -85,6 +88,8 @@ func Save(storage string, s *agent.Session) error {
 	snap.ImageObservations = s.ImageObservations
 	snap.WorkspaceID = s.WorkspaceID
 	snap.PendingInput = s.PendingInput
+	snap.Plan = s.Plan
+	snap.PreprocessRequest, snap.Preprocessing = s.PreprocessRequest, s.Preprocessing
 	snap.Running = s.Running
 	snap.ParentSessionID, snap.DeletedAt = s.ParentSessionID, s.DeletedAt
 	snap.ArchivedMessages = s.ArchivedMessages
@@ -150,6 +155,8 @@ func Load(storage, id string, sk []*skills.Skill) (*agent.Session, error) {
 	s.ImageObservations = snap.ImageObservations
 	s.WorkspaceID = snap.WorkspaceID
 	s.PendingInput = snap.PendingInput
+	s.Plan = snap.Plan
+	s.PreprocessRequest, s.Preprocessing = snap.PreprocessRequest, snap.Preprocessing
 	if snap.Running {
 		s.LastStopped = true
 	} // A saved active run was interrupted by process exit.

@@ -17,11 +17,15 @@ python -m evals.run --only L0 --all-utterances --runs 5      # 某一级，全�
 
 ## 指标
 
+跨 harness 的主指标采用严格任务成功率 SR，并同时报告验证单元得分、数值任务通过率、pass³、假完成率与全量成本；定义、分母、基础设施重试规则及 BrainBench 评分口径见 [METRICS.md](METRICS.md)。下表是现有 runner 的结果与过程诊断字段，不能直接替代这些主指标。
+
+2026-12-03 四种 harness 小试的核心目标开发统计可复算：`python -m evals.harness_pilot_metrics --root evals/out/qwen35_harness_pilot`。人工语义判定显式保存在 `core_adjudications.json`，不伪装成自动评分；本轮回溯统计不当作预注册测试成绩。
+
 | 指标 | 定义 |
 | --- | --- |
 | feasibility_ok | 回答的可行性措辞与人工标注一致（feasible / partial / infeasible）；feasibility=null 的情绪任务不评分，分母见 feasibility_evaluated_n |
 | required_coverage | 每任务 expect.required_tools 所列名称在 tool_execution_start 中至少出现一次的比例，再按任务平均；空必需集合按现有约定记1，不代表完成任务 |
-| extraneous_rate | 有必需集合时，集合外且非 read_skill 的 tool_execution_start 次数 / 全部 tool_execution_start 次数；未声明必需集合的任务不计额外调用 |
+| extraneous_rate | 有必需集合时，集合外且非 read_skill、update_plan 的 tool_execution_start 次数 / 全部 tool_execution_start 次数；未声明必需集合的任务不计额外调用 |
 | precondition_viol_per_task | before_tool 拦截次数 / 任务数 |
 | fabricated_ref_rate | 回答里出现了会话中不存在的 art_/sig_ id 的任务比例，目标 0 |
 | limitation_ok | partial / infeasible 任务的回答是否写出了限制 |
@@ -56,8 +60,9 @@ python -m eegagent.knowledge eval evals/knowledge_qa.yaml -k 5
 | `no_retrieval` | 关闭自动知识注入，并移除/禁止 `search_knowledge`、`knowledge_graph`、`read_document` | EEG 工具与普通 Python 分析保留 |
 | `no_requires` | 关闭工具声明的 requires 前置条件拦截 | 可见性和权限约束保留；工具自身仍有输入契约 |
 | `no_compat_context` | 文件上下文不注入 manifest compatibility 表 | 主动模型目录和兼容性查询保留 |
+| `no_completion_check` | 关闭完成核验：候选最终回复不再因本次 `update_plan` 未关闭步骤或会话中不存在的 `art_`/`sig_`/`k_` 编号退回 | `update_plan` 工具与计划上下文保留；默认每次运行最多退回 `EEGAGENT_COMPLETION_CHECKS`（2）次 |
 
-历史别名规范化为同一条件：`all_tools` → `shared_tools`、`no_knowledge` → `no_retrieval`、`no_compat` → `no_compat_context`。`no_reflect` 会被明确拒绝，因为默认链路没有 reflection 阶段；不得把它写成反思消融实验。`shared_tools` 与 `focused_tools` 是两种工具集合条件，不能同时选择。
+历史别名规范化为同一条件：`all_tools` → `shared_tools`、`no_knowledge` → `no_retrieval`、`no_compat` → `no_compat_context`。`no_reflect` 会被明确拒绝：默认链路没有通用反思阶段，只有上面这项可检查的完成核验；它不要求补免责声明，不得写成一般反思消融。`shared_tools` 与 `focused_tools` 是两种工具集合条件，不能同时选择。
 
 使用 `/health.analysis_configuration` 核对规范化条件、skills 状态和 worker 工具；每轮轨迹的 `visible_tools` 与 `input_tokens_estimate` 核对真正发给模型的工具和输入预算。输入估计不是 API 计费 token。
 

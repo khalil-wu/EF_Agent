@@ -110,14 +110,68 @@ func DefaultCompactor(client *llm.Client, maxTokens, keepTail int, requestSize f
 		text, _, usage, err := streamTurn(ctx, client.WithModel(s.LLMModel), req, nil, func(Event) {})
 		s.recordUsage(0, "compaction", started, usage, err == nil)
 		if err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			// Graceful microcompaction fallback (Claude Code style): fold oversized early tool payloads
+			// in-place and verify that context actually dropped below budget before continuing.
+			if microcompactToolResults(s.Messages[:cut]) > 0 && requestSize(s) < maxTokens {
+				emit(Event{Type: "compaction_end", Timestamp: time.Now(), Text: fmt.Sprintf("microcompacted early tool outputs, kept %d messages", len(s.Messages))})
+				return nil
+			}
 			return err
 		}
-		s.Summaries = append(s.Summaries, strings.TrimSpace(text))
+		s.Summaries = append(s.Summaries, stripResidualToolMarkup(strings.TrimSpace(text)))
 		s.ArchivedMessages = append(s.ArchivedMessages, s.Messages[:cut]...)
 		s.Messages = append([]llm.Message{}, s.Messages[cut:]...)
+		s.adjustRunStartAfterCut(cut)
 		emit(Event{Type: "compaction_end", Timestamp: time.Now(), Text: fmt.Sprintf("kept %d messages", len(s.Messages))})
 		return nil
 	}
+}
+
+// adjustRunStartAfterCut shifts runStart when earlier messages are archived so per-run loop detection,
+// ranToolThisRun, and artifact health checks never index past len(s.Messages).
+func (s *Session) adjustRunStartAfterCut(cut int) {
+	if cut <= 0 {
+		return
+	}
+	if s.runStart > cut {
+		s.runStart -= cut
+	} else {
+		s.runStart = 0
+	}
+}
+
+// stripResidualToolMarkup removes raw <tool_call> or DSML blocks if a model accidentally emits tool markup during prose summarization (Codex compact.rs pitfall).
+func stripResidualToolMarkup(summary string) string {
+	for _, pair := range [][2]string{{"<tool_call>", "</tool_call>"}, {"<｜DSML｜function_calls>", "</｜DSML｜function_calls>"}} {
+		for {
+			start := strings.Index(summary, pair[0])
+			if start < 0 {
+				break
+			}
+			end := strings.Index(summary[start:], pair[1])
+			if end < 0 {
+				summary = strings.TrimSpace(summary[:start])
+				break
+			}
+			summary = strings.TrimSpace(summary[:start] + "\n" + summary[start+end+len(pair[1]):])
+		}
+	}
+	return summary
+}
+
+func microcompactToolResults(msgs []llm.Message) int {
+	compacted := 0
+	for i := range msgs {
+		if msgs[i].Role == "tool" && len(msgs[i].Content) > toolResultMaxChars {
+			msgs[i].Content = strings.ToValidUTF8(msgs[i].Content[:toolResultMaxChars], "") +
+				fmt.Sprintf(" ...[microcompacted %d chars; artifacts retained in runtime_context]", len(msgs[i].Content)-toolResultMaxChars)
+			compacted++
+		}
+	}
+	return compacted
 }
 
 const toolResultMaxChars = 2000 // same value as pi's serializeConversation

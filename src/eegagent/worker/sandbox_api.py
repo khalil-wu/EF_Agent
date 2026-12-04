@@ -196,6 +196,10 @@ class EEGApi:
         self._manifests.update(rec.get("source_manifest_ids", []))
         return store.resolve_inside_storage(rec["uri"])
 
+    def read_artifact(self, artifact_id: str, part: str = "summary", **kwargs) -> dict:
+        """Convenience alias for eeg.call('read_artifact', artifact_id=..., part=...)."""
+        return self.call("read_artifact", artifact_id=artifact_id, part=part, **kwargs)
+
     # ------------------------------------------------------------ MNE bridge
 
     def to_mne(self, source_id: str, montage: str | None = "auto", events: bool = True):
@@ -313,6 +317,11 @@ class EEGApi:
                 metadata.setdefault("caption", caption)
             axes_labels = list(dict.fromkeys(label for ax in data.axes for label in (ax.get_xlabel(), ax.get_ylabel()) if label))
             metadata.setdefault("description", metadata.get("caption") or "；".join(axes_labels[:3]))
+        elif ext in ("csv", "npz"):
+            from eegagent.worker.sandbox import inspect_payload_file
+            inspection = inspect_payload_file(path)
+            if inspection is not None:
+                metadata.setdefault("inspection", inspection)
         record = store.save_artifact({
             "artifact_id": art_id, "kind": kind, "uri": str(path), "media_type": media,
             "source_manifest_ids": sorted(set(manifests or []) | self._manifests),

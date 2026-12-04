@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from scipy.signal import butter, filtfilt, iirnotch, resample_poly, sosfiltfilt
 
 from eegagent.worker import store
 from eegagent.worker.inspect_record import inspect_record
@@ -49,10 +50,54 @@ def test_preprocess_records_steps_and_changes_rate(manifest):
     assert art["kind"] == "normalized_signal"
     assert art["provenance"]["steps"][-3:] == ["notch_50", "bandpass_0.5_45", "resample_125"]
     assert out["summary"]["sample_rate_hz"] == 125
+    saved = np.load(art["uri"], allow_pickle=False)
+    checks = store.load_artifact(art["artifact_id"])["summary"]["saved_signal_checks"]
+    assert checks["shape"] == list(saved.shape)
+    assert checks["shape_matches"] and checks["finite"] and checks["dtype"] == str(saved.dtype)
     assert Path(art["uri"]).exists()
     # content-addressed: same inputs -> same id
     again = preprocess(manifest["manifest_id"], [{"op": "notch", "freq": 50}, {"op": "bandpass", "low": 0.5, "high": 45}, {"op": "resample", "target_hz": 125}])
     assert again["artifact"]["artifact_id"] == art["artifact_id"]
+
+
+def test_explicit_butterworth_pipeline_matches_independent_scipy(manifest):
+    source = np.load(manifest["source_path"])
+    b, a = iirnotch(50, 30, fs=250)
+    expected = resample_poly(
+        sosfiltfilt(butter(4, [1, 40], fs=250, btype="bandpass", output="sos"),
+                    filtfilt(b, a, source, axis=-1), axis=-1), 1, 2, axis=-1)
+    result = preprocess(manifest["manifest_id"], [
+        {"op": "notch", "freq": 50, "q": 30},
+        {"op": "bandpass", "low": 1, "high": 40, "method": "iir", "order": 4},
+        {"op": "resample", "target_hz": 125},
+    ])
+    actual = np.load(result["artifact"]["uri"])
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+    setting = result["summary"]["processing_settings"][1]
+    assert setting["method"] == "iir" and setting["order"] == 4 and setting["phase"] == "zero"
+
+
+def test_saved_signal_check_detects_nonfinite_data(storage):
+    data = np.zeros((2, 500))
+    data[0, 100] = np.nan
+    path = storage / "uploads" / "nonfinite.npy"
+    np.save(path, data)
+    manifest = inspect_record(str(path), sample_rate_hz=100, channel_names=["C3", "C4"])
+    result = preprocess(manifest["manifest_id"], [{"op": "pick_eeg"}])
+    checks = store.load_artifact(result["artifact"]["artifact_id"])["summary"]["saved_signal_checks"]
+    assert checks["shape_matches"] and not checks["finite"]
+
+
+def test_invalid_phase_method_explains_butterworth_recovery(manifest):
+    with pytest.raises(ValueError, match="method='iir'"):
+        preprocess(manifest["manifest_id"], [
+            {"op": "bandpass", "low": 1, "high": 40, "method": "zero_phase", "order": 4}])
+
+
+def test_fir_rejects_order_instead_of_silently_ignoring_it(manifest):
+    with pytest.raises(ValueError, match="FIR 不接受 order"):
+        preprocess(manifest["manifest_id"], [
+            {"op": "bandpass", "low": 1, "high": 40, "method": "fir", "order": 4}])
 
 
 def test_pipeline_alpha_dominates_on_occipital(manifest):
@@ -286,6 +331,84 @@ def test_de_convention_does_not_change_other_requested_frequency_bands(manifest)
     assert mixed["summary"]["de_bands"]["alpha"] == [8, 14]
     assert mixed["summary"]["feature_components"]["de"] == ["theta", "alpha", "beta", "gamma"]
     assert len(read_artifact(mixed["artifact"]["artifact_id"], part="de")["rows"][0]["values"]) == 4
+
+
+def test_requested_bands_and_welch_settings_are_applied_exactly(manifest):
+    from scipy.integrate import trapezoid
+    from scipy.signal import welch as scipy_welch
+    from eegagent.worker.processing import load_windows
+
+    windows = segment_signal(manifest["manifest_id"], 4, 2)["artifact"]["artifact_id"]
+    bands = {"alpha": [8, 12], "beta": [13, 30]}
+    result = extract_features(windows, ["bandpower", "de"], custom_bands=bands,
+                              welch={"segment_s": 1, "overlap": 0.25, "window": "hann"})
+    summary, artifact = result["summary"], result["artifact"]
+    assert summary["band_definition"] == "custom" and summary["bands"] == bands
+    assert summary["de_bands"] == bands
+    welch_settings = summary["measurement_settings"]["welch"]
+    assert (welch_settings["window"], welch_settings["nperseg"], welch_settings["noverlap"], welch_settings["source"]) == ("hann", 250, 62, "requested")
+    assert artifact["provenance"]["params"]["custom_bands"] == bands
+    assert artifact["provenance"]["params"]["welch"] == {"segment_s": 1.0, "overlap": 62 / 250, "window": "hann"}
+
+    _, payload, data, sr, _, _, _ = load_windows(windows)
+    expected = []
+    for window in payload["windows"]:
+        segment = data[:, window["start_sample"]:window["end_sample"]].astype(float)
+        frequencies, density = scipy_welch(segment, fs=sr, nperseg=250, noverlap=62, nfft=250, window="hann",
+                                           detrend="constant", scaling="density", axis=1)
+        expected.append([trapezoid(density[:, (frequencies >= low) & (frequencies <= high)],
+                                   frequencies[(frequencies >= low) & (frequencies <= high)], axis=1)
+                         for low, high in bands.values()])
+    np.testing.assert_allclose(np.load(artifact["uri"])["bandpower"], np.transpose(np.array(expected), (0, 2, 1)), rtol=1e-5, atol=1e-6)
+
+
+def test_default_feature_requests_keep_their_documented_settings_and_identity(manifest):
+    windows = segment_signal(manifest["manifest_id"], 4, 2)["artifact"]["artifact_id"]
+    first = extract_features(windows, ["bandpower"])
+    again = extract_features(windows, ["bandpower"], bands="standard")
+    assert first["artifact"]["artifact_id"] == again["artifact"]["artifact_id"]
+    assert "custom_bands" not in first["artifact"]["provenance"]["params"]
+    assert first["summary"]["band_definition"] == "standard"
+    welch_settings = first["summary"]["measurement_settings"]["welch"]
+    assert (welch_settings["window"], welch_settings["nperseg"], welch_settings["noverlap"], welch_settings["source"]) == ("hamming", 500, 250, "default")
+    custom = extract_features(windows, ["bandpower"], custom_bands={"alpha": [8, 13], "theta": [4, 8]})
+    assert custom["artifact"]["artifact_id"] != first["artifact"]["artifact_id"]
+
+
+@pytest.mark.parametrize("arguments, message", [
+    ({"welch": {"segment_s": 5}}, "超过分析窗口长度"),
+    ({"welch": {"nperseg": 128}}, "不支持参数"),
+    ({"welch": {"window": "kaiser"}}, "welch.window"),
+    ({"custom_bands": {"alpha": [12, 8]}}, "范围无效"),
+    ({"custom_bands": {"α": [8, 12]}}, "频带名"),
+    ({"custom_bands": {"beta": [13, 30]}, "features": ["asymmetry"]}, "alpha"),
+    ({"custom_bands": {"alpha": [8, 12]}, "features": ["de"], "de_method": "torcheeg_var"}, "固定四频带"),
+])
+def test_invalid_requested_feature_settings_fail_instead_of_falling_back(manifest, arguments, message):
+    windows = segment_signal(manifest["manifest_id"], 4, 2)["artifact"]["artifact_id"]
+    arguments = {"features": ["bandpower"], **arguments}
+    with pytest.raises(ValueError, match=message):
+        extract_features(windows, **arguments)
+
+
+def test_tool_dispatch_forwards_requested_feature_settings(manifest):
+    from eegagent.worker.tools import run_tool
+
+    windows = segment_signal(manifest["manifest_id"], 4, 2)["artifact"]["artifact_id"]
+    result = run_tool("extract_features", {"windows_id": windows, "features": ["bandpower"],
+                                           "custom_bands": {"alpha": [9, 11]}, "welch": {"segment_s": 2, "window": "hann"}})
+    assert result["summary"]["bands"] == {"alpha": [9, 11]}
+    assert result["summary"]["measurement_settings"]["welch"]["window"] == "hann"
+
+
+def test_replay_recipe_keeps_requested_feature_settings(manifest):
+    from eegagent.worker.recipes import export_python
+
+    windows = segment_signal(manifest["manifest_id"], 4, 2)["artifact"]["artifact_id"]
+    features = extract_features(windows, ["bandpower"], custom_bands={"alpha": [9, 11]},
+                                welch={"segment_s": 1, "window": "hann"})["artifact"]["artifact_id"]
+    script = Path(export_python(features)["artifact"]["uri"]).read_text(encoding="utf-8")
+    assert "'custom_bands': {'alpha': [9.0, 11.0]}" in script and "'window': 'hann'" in script
 
 
 def test_readback_binds_values_to_source_coordinates_and_measurement_convention(storage):

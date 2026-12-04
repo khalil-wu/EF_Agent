@@ -219,6 +219,17 @@ def stop_session_script(session_id: str):
     return stop_script(session_id)
 
 
+def _missing_argument_message(name: str, exc: KeyError) -> str:
+    """Turn a bare KeyError into a correction the model can act on."""
+    field = str(exc.args[0]) if exc.args else str(exc)
+    properties = next((t["input_schema"].get("properties", {}) for t in TOOL_DEFINITIONS if t["name"] == name), {})
+    if field in ("path", "manifest_id") and {"path", "manifest_id"} <= set(properties):
+        return (f"{name} 缺少输入记录：已上传或已登记的记录传 manifest_id（file_context 中的 sig_...），"
+                "工作区未登记文件传 path，二者填一个。eeg_metadata 不能代替记录标识。")
+    hint = properties.get(field, {}).get("description")
+    return f"{name} 缺少必填参数 {field}" + (f"：{hint}" if hint else "。请补充该参数后重试，不要重复相同调用。")
+
+
 @app.post("/tools/{name}")
 def call_tool(name: str, body: ToolCall):
     if name not in DISPATCH:
@@ -226,7 +237,7 @@ def call_tool(name: str, body: ToolCall):
     try:
         return run_tool(name, body.args)
     except KeyError as exc:
-        return JSONResponse({"status": "error", "error": {"code": "missing_argument", "message": f"Missing field: {exc}", "recoverable": True}}, status_code=400)
+        return JSONResponse({"status": "error", "error": {"code": "missing_argument", "message": _missing_argument_message(name, exc), "recoverable": True}}, status_code=400)
     except (FileNotFoundError, PermissionError, ValueError, TypeError) as exc:
         return JSONResponse({"status": "error", "error": {"code": type(exc).__name__, "message": str(exc), "recoverable": True}}, status_code=400)
     except ImportError as exc:

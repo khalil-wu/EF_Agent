@@ -20,7 +20,7 @@ const attachmentViewer=AttachmentPreview.mount($('#attachmentPreview'),{load:asy
 const eventTraces=new Map();
 const workspaceMount=WorkspaceMount.mount({api,select:id=>newSession(false,id)});
 const fileMentions=FileMentions.mount({input:$('#input'),menu:$('#mentionMenu'),chips:$('#referenceChips'),list:referenceSuggestions,scope:()=>sessionId+'|'+currentWorkspaceID,preview:openReference,changed:autosize});
-const TOOL_LABEL={analyze_signal:'本地信号分析',workspace_quality:'批量检查信号质量',workspace_files:'整理工作区',write_file:'保存工作区文件',edit_file:'修改工作区文件',save_to_workspace:'保存分析结果到工作区',request_user_input:'补充分析信息',update_record_metadata:'登记数据说明',read_skill:'读取分析方法',list_files:'查找数据',read_file:'读取文件',read_document:'阅读文档',inspect_record:'检查数据结构',inspect_image:'审阅图像与图表',preprocess:'预处理',clean_artifacts:'去除伪迹',detect_transients:'定位瞬态候选',segment_signal:'划分时间窗',extract_features:'提取特征',save_emotion_assessment:'保存情绪判断',plot:'绘制图表',export:'导出结果',read_artifact:'读取结果',device_lookup:'核对设备',check_model_compat:'检查模型适用性',list_models:'查看识别模型',route_model:'选择识别模型',run_model:'执行识别模型',recognize_emotion:'识别情绪',run_python:'执行分析脚本',search_knowledge:'检索知识',knowledge_graph:'查询知识关系'};
+const TOOL_LABEL={analyze_signal:'本地信号分析',workspace_quality:'批量检查信号质量',workspace_files:'整理工作区',write_file:'保存工作区文件',edit_file:'修改工作区文件',save_to_workspace:'保存分析结果到工作区',request_user_input:'补充分析信息',update_plan:'更新工作计划',update_record_metadata:'登记数据说明',read_skill:'读取分析方法',list_files:'查找数据',read_file:'读取文件',read_document:'阅读文档',inspect_record:'检查数据结构',inspect_image:'审阅图像与图表',preprocess:'预处理',clean_artifacts:'去除伪迹',detect_transients:'定位瞬态候选',segment_signal:'划分时间窗',extract_features:'提取特征',save_emotion_assessment:'保存情绪判断',plot:'绘制图表',export:'导出结果',read_artifact:'读取结果',device_lookup:'核对设备',check_model_compat:'检查模型适用性',list_models:'查看识别模型',route_model:'选择识别模型',run_model:'执行识别模型',recognize_emotion:'识别情绪',run_python:'执行分析脚本',search_knowledge:'检索知识',knowledge_graph:'查询知识关系'};
 let serviceState={worker:'unknown',model:'…'}, requestFailure='';
 const KIND_ICON={report:'description',plot:'image',features:'grid_on',windows:'view_week',normalized_signal:'waves',table:'download',compat_report:'rule',prediction:'insights',emotion_assessment:'insights',aggregate:'stacked_line_chart'};
 const KIND_LABEL={report:'研究报告',plot:'图',features:'特征',windows:'窗口表',normalized_signal:'预处理信号',table:'导出文件',prediction:'预测',emotion_assessment:'情绪判断',aggregate:'聚合'};
@@ -406,6 +406,7 @@ function formatToolArgs(name,a){
     case 'knowledge_graph':return a.entity||`${a.path_from||''} → ${a.path_to||''}`;
     case 'device_lookup':return [a.vendor,a.model].filter(Boolean).join(' ');
     case 'request_user_input':return a.questions.map(q=>q.question).join(' · ');
+    case 'update_plan':return `${(a.plan||[]).filter(step=>step.status==='completed').length}/${(a.plan||[]).length} 步完成`+((a.plan||[]).find(step=>step.status==='in_progress')?` · 进行中：${a.plan.find(step=>step.status==='in_progress').step}`:'');
     case 'update_record_metadata':return '保存用户确认的数据参数';
     case 'check_model_compat':return '比较数据与模型输入要求';
     case 'list_models':return ({emotion:'情绪识别',sleep_stage:'睡眠分期',embedding:'EEG 表征'})[a.task]||'查看模型目录';
@@ -472,6 +473,7 @@ function toolResultSummary(name,result){if(!result||typeof result!=='object')ret
     case 'plot':return `图已生成（${(r.summary||{}).kind||''}）`;
     case 'check_model_compat':return '已检查识别方法的输入条件';
     case 'request_user_input':return '等待用户回答';
+    case 'update_plan':return r.open_steps?`还有 ${r.open_steps} 步未完成`:'计划步骤均已关闭';
     case 'update_record_metadata':return '用户确认的信息已登记';
     case 'list_models':return `${r.models.length} 个登记模型`;
     case 'route_model':return r.selected_model?'已匹配适用的识别方法':'已核对输入条件，尚未进行识别';

@@ -13,8 +13,17 @@ from eegagent.worker.store import load_manifest, save_manifest
 
 
 def analyze_signal(args, session_id):
-    metadata = args.get("eeg_metadata",{})
-    manifest = load_manifest(args["manifest_id"]) if args.get("manifest_id") else inspect_record(args["path"], sample_rate_hz=metadata.get("sample_rate_hz"), channel_names=metadata.get("channel_names"), trial_index=args.get("trial_index"))
+    metadata = dict(args.get("eeg_metadata") or {})
+    for placeholder_key in ("dataset", "reference", "task_mode"):
+        if isinstance(metadata.get(placeholder_key), str) and metadata[placeholder_key].strip().lower() in ("", "unknown"):
+            metadata.pop(placeholder_key, None)
+    manifest_id = (args.get("manifest_id") or "").strip() if isinstance(args.get("manifest_id"), str) else args.get("manifest_id")
+    raw_path = (args.get("path") or "").strip() if isinstance(args.get("path"), str) else args.get("path")
+    if not manifest_id and not raw_path:
+        raise KeyError("manifest_id")
+    manifest = load_manifest(manifest_id) if manifest_id else inspect_record(raw_path, sample_rate_hz=metadata.get("sample_rate_hz"), channel_names=metadata.get("channel_names"), trial_index=args.get("trial_index"))
+    if metadata.get("channel_names") == manifest.get("channel_names") and manifest.get("channel_layout", {}).get("source") in ("file_header", "user_confirmed"):
+        metadata.pop("channel_names", None)
     trial = args.get("trial_index")
     if metadata or (trial is not None and trial != manifest.get("trial_index")):
         manifest = update_record_metadata(manifest["manifest_id"], trial_index=trial, **metadata)["manifest"]
@@ -46,14 +55,16 @@ def analyze_signal(args, session_id):
         artifacts = [windows["artifact"],features["artifact"],*figures,table["artifact"]]
         if review:
             powers = features["summary"].get("mean_bandpower",{})
+            attenuated = set(features["summary"].get("prior_filter_attenuated_bands") or ())
+            valid_powers = {b: v for b, v in powers.items() if b not in attenuated and v is not None}
             bands = {"delta":"δ", "theta":"θ", "alpha":"α", "beta":"β", "gamma":"γ"}
             rationale = f"已完成 {start:g}–{end:g} 秒的本地特征测量。"
-            if powers:
-                rationale += "平均频带功率（" + features["summary"]["power_unit"] + "）：" + "，".join(f"{bands[band]} {value:.3g}" for band,value in powers.items()) + "。"
+            if valid_powers:
+                rationale += "平均频带功率（" + features["summary"]["power_unit"] + "）：" + "，".join(f"{bands.get(band, band)} {value:.3g}" for band,value in valid_powers.items()) + "。"
             assessment = save_emotion_assessment(features["artifact"]["artifact_id"],[],None,rationale,assessment_status="unassessed")
             artifacts.append(assessment["artifact"])
         quality_brief = {key: quality[key] for key in ["scope", "sample_time_range_s", "sample_count", "amplitude_unit", "flat_channels", "line_noise_ratio", "line_noise_bands_hz", "noise_metric"]}
-        feature_brief = {key: value for key, value in features["summary"].items() if key in ["n_windows", "n_channels", "features", "channel_names", "bands", "band_names", "mean_bandpower", "relative_bandpower", "relative_bandpower_basis", "power_unit", "amplitude_unit", "mean_de", "de_method", "de_unit", "de_bands", "de_filter", "de_log_base", "de_input_amplitude_unit", "de_variance_ddof", "mean_hjorth", "mean_spectral_entropy", "feature_component_units", "frontal_alpha_asymmetry", "asymmetry_note"]}
+        feature_brief = {key: value for key, value in features["summary"].items() if key in ["n_windows", "n_channels", "features", "channel_names", "bands", "band_names", "mean_bandpower", "relative_bandpower", "relative_bandpower_basis", "prior_filter_attenuated_bands", "notes", "power_unit", "amplitude_unit", "mean_de", "de_method", "de_unit", "de_bands", "de_filter", "de_log_base", "de_input_amplitude_unit", "de_variance_ddof", "mean_hjorth", "mean_spectral_entropy", "feature_component_units", "frontal_alpha_asymmetry", "asymmetry_note"]}
         return {"status":"ok", "manifest":manifest, "artifacts":artifacts,
                 "summary":{"quality":quality_brief,"features":feature_brief,"time_range_s":[start,end],"n_windows":windows["summary"]["n_windows"],"emotion_review":review,"prediction_executed":False}}
     finally:

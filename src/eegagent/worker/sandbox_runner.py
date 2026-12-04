@@ -146,6 +146,7 @@ try:
 
     api = EEGApi(cfg["session_id"], SCRATCH, cfg["run_id"], cfg["code_sha"],
                  workspace_id=cfg.get("workspace_id"), call_tool=_call_local_tool, checkpoint=_checkpoint)
+    sys.modules["eeg"] = api
     code = open(cfg["code_path"], encoding="utf-8").read()
     g = {"__name__": "__main__", "__file__": cfg["code_path"], "eeg": api}
     with open(cfg["progress_path"], "a", encoding="utf-8", buffering=1) as events:

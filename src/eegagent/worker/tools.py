@@ -51,13 +51,13 @@ RECORD_METADATA_PROPERTIES = {
             "bandpass_hz": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 2, "maxItems": 2},
             "notch_hz": {"type": "array", "items": {"type": "number", "exclusiveMinimum": 0}},
             "reference": {"type": "string", "enum": ["referential", "bipolar", "average", "mastoids", "unknown"]}}, "additionalProperties": False}],
-        "description": "登记已有处理事实，不执行处理。已知数据集用契约名；一般记录用明确的highpass_hz/lowpass_hz等对象。采样率、通道和数值单位分别登记。"},
+        "description": "登记已有处理事实，不执行处理。仅当用户明确声明为 DEAP 官方预处理版或 EAV 数据集原始记录时才用契约名 deap_official_preprocessed/eav_raw（普通未知来源原始信号省略此字段，切勿填 eav_raw）；一般记录用明确的 highpass_hz/lowpass_hz 等对象。"},
     "video_role": {"type": "string", "enum": ["face", "stimulus", "other"]},
     "sync_offset_s": {"type": "number", "description": "视频0秒在原始EEG轴的位置；单trial视频对齐该trial的原始起点"},
 }
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
-    {"name":"analyze_signal","version":"1.0","description":"一次完成所选 EEG 记录/试次的本地质量、波形、PSD、逐窗特征和 CSV。没有适用分类模型而用户需要情绪分析时设 emotion_review=true，同时保存测量审阅；不运行分类模型。eeg_metadata 只传消息或采集说明已有的事实，已登记字段省略。", "input_schema":{"type":"object","properties":{"manifest_id":{"type":"string"},"path":{"type":"string"},"trial_index":{"type":"integer"},"start_s":{"type":"number"},"end_s":{"type":"number"},"window_s":{"type":"number","default":4},"stride_s":{"type":"number","default":2},"features":{"type":"array","items":{"type":"string"}},"emotion_review":{"type":"boolean","default":False},"eeg_metadata":{"type":"object","additionalProperties":False,"properties":{key:value for key,value in RECORD_METADATA_PROPERTIES.items() if key not in ("video_role","sync_offset_s","label_names")}}}},"output_schema":{"type":"object"}, **_RO},
+    {"name":"analyze_signal","version":"1.0","description":"一次完成所选 EEG 记录/试次的本地质量、波形、PSD、逐窗特征和 CSV。没有适用分类模型而用户需要情绪分析时设 emotion_review=true，同时保存测量审阅；不运行分类模型。eeg_metadata 只传消息或采集说明已有的事实，已登记字段省略。", "input_schema":{"type":"object","properties":{"manifest_id":{"type":"string","description":"已上传或已登记记录的 manifest_id（file_context 中的 sig_...）；与 path 二选一"},"path":{"type":"string","description":"工作区中尚未登记的 EEG 文件路径；与 manifest_id 二选一"},"trial_index":{"type":"integer"},"start_s":{"type":"number"},"end_s":{"type":"number"},"window_s":{"type":"number","default":4},"stride_s":{"type":"number","default":2},"features":{"type":"array","items":{"type":"string"}},"emotion_review":{"type":"boolean","default":False},"eeg_metadata":{"type":"object","additionalProperties":False,"properties":{key:value for key,value in RECORD_METADATA_PROPERTIES.items() if key not in ("video_role","sync_offset_s","label_names")}}}},"output_schema":{"type":"object"}, **_RO},
     {"name":"workspace_quality","version":"1.0","description":"一次检查当前工作区中全部未排除 EEG 文件及其全部试次的完整质量，保存逐文件/试次 CSV。不会调用情绪分类模型，不删除或自动排除文件。已有采样率可一次传入；文件自带参数优先采用。", "input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"sample_rate_hz":{"type":"number","exclusiveMinimum":0}}},"output_schema":{"type":"object"}, **_RO},
     {"name": "workspace_files", "version": "1.0", "description": "管理当前挂接的本地工作区。list 查看目录，inspect 登记 EEG/视频/文档结构并返回实际 manifest_id；exclude/include 控制批量分析范围，不删除文件；mkdir/rename/move 整理原文件；trash 移到可恢复的回收区，restore 恢复。仅按用户的文件管理目标操作。",
      "input_schema": {"type":"object","properties":{"action":{"type":"string","enum":["list","inspect","exclude","include","mkdir","rename","move","trash","restore"]},"path":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"destination":{"type":"string"},"trash_id":{"type":"string"}},"required":["action"]},"output_schema":{"type":"object"}, **_RO},
@@ -203,17 +203,20 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     # ------------------------------------------------------------ processing
     {
-        "name": "preprocess", "version": "1.3",
-        "description": "按 steps 顺序处理 EEG，返回可继续分析的信号。滤波、重采样与基线处理分别在连续段或 epoch 内执行，保留每段原始时间及事件相对坐标。参数按任务或训练契约确定。",
+        "name": "preprocess", "version": "1.5",
+        "description": "按 steps 顺序处理 EEG，返回信号及实际 processing_settings。bandpass 默认 method=iir：Butterworth + sosfiltfilt，已是零相位；method=fir 是另一种算法，不能替代指定的 Butterworth。滤波、重采样与基线处理在连续段或 epoch 内独立执行，保留原始时间及事件坐标。",
         "input_schema": {"type": "object", "properties": {
             "source_id": _SRC,
             "steps": {"type": "array", "items": {"type": "object", "properties": {
                 "op": {"type": "string", "enum": ["pick_eeg", "pick_channels", "rereference", "notch", "bandpass", "resample", "remove_baseline", "normalize"]},
                 "channels": {"type": "array", "items": {"type": "string"}}, "channel": {"type": "string"},
-                "freq": {"type": "number", "description": "陷波频率 Hz"}, "q": {"type": "number"},
+                "freq": {"type": "number", "description": "仅 notch：陷波中心频率 Hz"}, "q": {"type": "number", "description": "仅 notch：无量纲品质因数 Q，不是滤波阶数"},
                 "low": {"type": "number", "description": "带通下限 Hz"}, "high": {"type": "number", "description": "带通上限 Hz"},
-                "order": {"type": "integer"}, "method": {"type": "string", "description": "参考 car（平均参考，也可写 average）/channel；滤波 iir/fir；归一化按方法选"},
-                "target_hz": {"type": "number"}, "seconds": {"type": "number"}, "drop": {"type": "boolean"}}, "required": ["op"]}},
+                "order": {"type": "integer", "minimum": 1, "description": "仅 bandpass/iir 的 Butterworth 滤波器阶数，默认 4；不是步骤序号，操作顺序由 steps 数组位置表示；fir 不接受此参数"},
+                "method": {"type": "string", "description": "参考 car（平均参考，也可写 average）/channel；bandpass 的 iir=零相位 Butterworth（默认，sosfiltfilt），fir=自动长度窗函数 FIR（不支持 order）；zero_phase 不是方法名；归一化按方法选"},
+                "target_hz": {"type": "number", "description": "仅 resample：输出采样率 Hz"},
+                "seconds": {"type": "number", "description": "仅 remove_baseline：基线时长秒"},
+                "drop": {"type": "boolean", "description": "仅 remove_baseline：是否裁掉基线样本"}}, "required": ["op"]}},
         },
             "required": ["source_id", "steps"]},
         "output_schema": {"type": "object"}, **dict(_RO, execution_mode="sequential", estimated_cost="n_samples * n_channels"),
@@ -248,12 +251,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "extract_features", "version": "1.6",
-        "description": "从窗口表计算 EEG 特征，返回数值、单位、实际频带、Welch 参数及聚合口径。connectivity 是逐窗 Pearson 通道相关。bands 控制普通频带特征；torcheeg_var 的 DE 单独使用其四频带，不改变 bandpower。",
+        "description": "从窗口表计算 EEG 特征（自动仅选 EEG 通道）。bandpower 采用 Welch PSD 梯形积分；DE 公式为 0.5*log(2πe*var)，支持通过 de_log_base('2'=bit | 'e'=nat自然对数)、de_ddof(0|1)、de_order 与 de_filter_scope('window'窗内滤波 | 'continuous'整段连续信号先带通滤波再切窗) 精确对齐协议。若需自定义 FFT 长度或本工具未覆盖的统计量，直接用 run_python 实现。",
         "input_schema": {"type": "object", "properties": {
             "windows_id": {"type": "string", "description": "segment_signal 产物 id"},
             "features": {"type": "array", "items": {"type": "string", "enum": ["psd", "bandpower", "de", "hjorth", "band_stats", "spectral_entropy", "asymmetry", "connectivity", "rms", "line_length", "zero_crossing_rate"]}},
-            "bands": {"type": "string", "enum": ["standard", "camer_5band"], "default": "standard"},
-            "de_method": {"type": "string", "enum": ["libeer_filtfilt", "torcheeg_var"], "default": "libeer_filtfilt"}},
+            "bands": {"type": "string", "enum": ["standard", "camer_5band"], "default": "standard", "description": "standard 的 alpha 为 8–13 Hz，camer_5band 为 8–14 Hz；给出 custom_bands 时不使用"},
+            "custom_bands": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                             "description": "用户指定频带，如 {\"alpha\": [8, 12], \"beta\": [13, 30]}；两端点都包含，替代 bands 预设，也用于 libeer_filtfilt 的 DE。asymmetry 需要名为 alpha 的频带"},
+            "welch": {"type": "object", "additionalProperties": False, "properties": {
+                "segment_s": {"type": "number", "exclusiveMinimum": 0, "description": "Welch 子段秒数，不超过窗长"},
+                "overlap": {"type": "number", "minimum": 0, "exclusiveMaximum": 1, "description": "相邻子段重叠比例"},
+                "window": {"type": "string", "enum": ["hamming", "hann", "blackman", "boxcar"]}},
+                "description": "PSD 估计参数；省略时为 2 s（不超过窗长）Hamming 子段、50% 重叠"},
+            "de_method": {"type": "string", "enum": ["libeer_filtfilt", "torcheeg_var"], "default": "libeer_filtfilt"},
+            "de_log_base": {"type": "string", "enum": ["2", "e", "10"], "default": "2", "description": "DE 对数底：'2' 为 bit（默认），'e' 为自然对数 ln（nat）"},
+            "de_ddof": {"type": "integer", "enum": [0, 1], "description": "DE 方差自由度修正 ddof（0 或 1）；省略时 libeer_filtfilt 用 1，torcheeg_var 用 0"},
+            "de_order": {"type": "integer", "minimum": 1, "description": "DE 带通 Butterworth 阶数；省略时 libeer_filtfilt 用 3，torcheeg_var 用 5"},
+            "de_filter_scope": {"type": "string", "enum": ["window", "continuous"], "default": "window", "description": "'window' 在每个窗口内滤波；'continuous' 先对整段连续源信号带通滤波再按窗口切分算方差"}},
             "required": ["windows_id", "features"]},
         "output_schema": {"type": "object"},
         **dict(_RO, estimated_cost="n_windows * n_channels", requires={"artifact_kind": {"windows_id": "windows"}}),
@@ -321,9 +335,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     # ------------------------------------------------------------ scripting & knowledge
     {
         "name": "run_python", "version": "1.3",
-        "description": "执行自定义 Python 分析或多文件循环。eeg.call复用本地读取、科学与工作区工具；eeg.save_*保存带来源和科学上下文的产物。scratch中实际写出的CSV、报告、图和脚本也会登记为可预览下载的文件。继承当前工作区，工作区写入通过eeg.call完成。详细写法见scripting/references/api.md。",
+        "description": "执行自定义 Python 精确科学计算、定制参数滤波/谱估计或多文件批处理。预置 eeg 对象核心接口（无需先读文档即可直接调用，import eeg 亦兼容）：eeg.load_signal(id)->(data[C,N],sr,names)（注意第0维是通道、第1维是时间样本，单通道取 data[c] 勿写 data[:,c]）；eeg.load_windows(win_id)->(windows,data[C,N],sr,names)；eeg.load_features(feat_id)->{'arrays':{'bandpower':[W,C,B],...},'windows':list,'channel_names':list,'bands':dict,'summary':dict}；eeg.read_artifact(id,part=...)；eeg.to_mne(id)->Raw；eeg.save_table(rows_or_df,summary,name=...)；eeg.save_figure(fig,summary,title=...)；eeg.save_artifact(kind,data,summary)；eeg.call(tool,**kw)。当前目录写出的 CSV/JSON/MD/PNG/NPY/NPZ 自动登记产物并附带维度与有限值检验。",
         "input_schema": {"type": "object", "properties": {
-            "code": {"type": "string", "description": "完整可运行的 Python 代码；用 print 输出摘要，用 eeg.save_* 保存要引用的结果"},
+            "code": {"type": "string", "description": "完整可运行的 Python 代码；用 print 输出关键核对数值，用 eeg.save_* 或直接写文件保存交付产物"},
             "timeout_s": {"type": "number", "default": 120, "description": "最长 900"},
             "label": {"type": "string", "description": "一句话说明这段脚本做什么（写入脚本文件头）"}},
             "required": ["code"]},
@@ -447,7 +461,10 @@ DISPATCH: dict[str, Callable[..., dict]] = {
     "clean_artifacts": lambda a, sid: _run_clean(a),
     "segment_signal": lambda a, sid: segment_signal(a["source_id"], a["window_s"], a.get("stride_s"), a.get("partial", "drop"),
                                                     a.get("max_windows"), a.get("start_s"), a.get("end_s")),
-    "extract_features": lambda a, sid: extract_features(a["windows_id"], a["features"], a.get("bands", "standard"), a.get("de_method", "libeer_filtfilt")),
+    "extract_features": lambda a, sid: extract_features(a["windows_id"], a["features"], a.get("bands", "standard"), a.get("de_method", "libeer_filtfilt"),
+                                                        a.get("custom_bands"), a.get("welch"),
+                                                        a.get("de_log_base", "2"), a.get("de_ddof"), a.get("de_order"),
+                                                        a.get("de_filter_scope", "window")),
     "save_emotion_assessment": lambda a, sid: save_emotion_assessment(a["features_id"], a.get("labels", []), a.get("label"), a["rationale"], a.get("predictions"), a["assessment_status"]),
     "plot": lambda a, sid: plot(a["kind"], a["source_id"], a.get("start_s"), a.get("end_s"), a.get("channels"), a.get("band"), a.get("profile", "screen"), a.get("width", "wide")),
     "detect_transients": lambda a, sid: detect_transients(a["source_id"], a.get("start_s"), a.get("end_s"), a.get("channels"),

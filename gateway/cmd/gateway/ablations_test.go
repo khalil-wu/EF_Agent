@@ -26,7 +26,7 @@ func TestAblationsCanonicalControlsAndAliases(t *testing.T) {
 
 func TestAblationsRejectNonexistentAndContradictoryInterventions(t *testing.T) {
 	for _, test := range []struct{ value, reason string }{
-		{"no_reflect", "no reflection hook"},
+		{"no_reflect", "no_completion_check"},
 		{"made_up", "unknown"},
 		{"shared_tools,focused_tools", "different tool interfaces"},
 	} {
