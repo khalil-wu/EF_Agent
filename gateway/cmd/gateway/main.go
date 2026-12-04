@@ -186,6 +186,7 @@ func main() {
 		DisablePreflightContract: ablation["no_preflight_contract"],
 		DisableEvidenceLedger:    ablation["no_evidence_ledger"],
 		DisableDAGInvalidation:   ablation["no_dag_invalidation"],
+		LeanPrompt:               ablation["lean_harness"],
 		SystemFn: func(s *agent.Session) string {
 			var hidden map[string]bool
 			if ablation["lean_harness"] {
@@ -196,7 +197,7 @@ func main() {
 			if ablation["focused_tools"] {
 				activeForPrefix = s.ActiveSkill
 			}
-			return prompt.StaticPrefix(prompt.PrefixOptions{Skills: sk, Active: activeForPrefix, Mode: s.Mode, ToolDefs: all, Project: project, Hidden: hidden})
+			return prompt.StaticPrefix(prompt.PrefixOptions{Skills: sk, Active: activeForPrefix, Mode: s.Mode, ToolDefs: all, Project: project, Hidden: hidden, Lean: ablation["lean_harness"]})
 		},
 		FileCtxFn: func(s *agent.Session) string {
 			ms := s.Manifests
@@ -217,7 +218,7 @@ func main() {
 			if rc := prompt.RuntimeContextWithLedger(s.Artifacts, s.ScratchFiles, ledgerForCtx); rc != "" {
 				parts = append(parts, rc)
 			}
-			if !ablation["no_retrieval"] {
+			if !ablation["no_retrieval"] && !s.HasActiveKnowledgeLookup() {
 				if kc := prompt.KnowledgeContext(s.Knowledge, s.KnowledgeFacts); kc != "" {
 					parts = append(parts, kc)
 				}
@@ -237,7 +238,11 @@ func main() {
 					parts = append(parts, fmt.Sprintf("<active_skill name=%q>\n%s\n</active_skill>", s.ActiveSkill.Name, strings.TrimSpace(s.ActiveSkill.Body())))
 				}
 			}
-			parts = append(parts, "<reply_format>\n"+prompt.ReplyFormat+"\n</reply_format>")
+			replyFmt := prompt.ReplyFormat
+			if ablation["lean_harness"] {
+				replyFmt = prompt.LeanReplyFormat
+			}
+			parts = append(parts, "<reply_format>\n"+replyFmt+"\n</reply_format>")
 			return strings.Join(parts, "\n\n")
 		},
 		Hooks:     hk,

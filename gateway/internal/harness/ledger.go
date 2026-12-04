@@ -101,6 +101,7 @@ type EvidenceRecord struct {
 	Succeeded        bool              `json:"succeeded"`
 	ErrorCode        string            `json:"error_code,omitempty"`
 	ErrorCategory    ErrorCategory     `json:"error_category,omitempty"`
+	ErrorMessage     string            `json:"error_message,omitempty"`
 	ErrorFingerprint string            `json:"error_fingerprint,omitempty"`
 	Lineage          EvidenceLineage   `json:"lineage,omitempty"`
 	Coverage         EvidenceCoverage  `json:"coverage,omitempty"`
@@ -253,6 +254,9 @@ func (l *ExecutionEvidenceLedger) TrailingUnrecoveredFailure(runSeq int) (bool, 
 		detail := r.ToolName
 		if r.ErrorCode != "" {
 			detail += " (" + r.ErrorCode + ")"
+		}
+		if r.ErrorMessage != "" {
+			detail += ": " + r.ErrorMessage
 		}
 		return true, detail
 	}

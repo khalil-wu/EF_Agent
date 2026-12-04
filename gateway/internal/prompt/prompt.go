@@ -17,6 +17,7 @@ import (
 	"html"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -113,6 +114,20 @@ func LoadProjectContext(dirs []string) []ContextFile {
 	return out
 }
 
+const LeanPreamble = `你是 EFAgent，专注脑电（EEG）与多模态研究的科学分析助手。所有计算通过工具完成，结论严格基于工具输出与已读原文，简洁准确作答。`
+
+const LeanReplyFormat = `先给结论与关键数值/范围，再用真实产物编号或原文引用支撑；仅在工具实际返回图表后用 ![图名](artifact://art_id) 引用。`
+
+const LeanRules = `- 直接动手执行：需工具计算或查资料时当轮直接发出 tool_calls，不发空头计划，不编造缺失元数据、数值、文件名或引用编号。
+- 知识与规范核查：若上下文含 <knowledge> 局部预检片段但问题涉及多文档、完整参数表或片段未明示的细节，必须先调用 read_document(doc_id=...) 或 search_knowledge 读完完整原文再作答。
+- 严格遵守 <file_context> 事实与 hazard 红线：外周非 EEG 通道禁入 CAR 或 EEG 均值；尊重已做的带通滤波与基线时间偏移（已滤除频带不可恢复，须说明不可行）；物理单位未知时如实标注；单次 FAA = ln(P_F4) − ln(P_F3) 仅反映额叶 alpha 不对称，严禁直接断言确定性离散情绪。
+- 确定性工具优先、白盒脚本用于聚合与扩展：
+  1) 全段信号质量/平直通道/50Hz 工频排查：直接调 inspect_record(manifest_id, quality_scope="full", eeg_only=true)。
+  2) 标准预处理（选 EEG/选通道/crop 截取/去基线/CAR/陷波/带通/重采样）：直接调 preprocess，严格按用户给定步骤、顺序与算法执行，不擅自增删操作（user_quote 原样引用要求，full_record 必填，FIR 不传阶数）。
+  3) 逐窗频谱、相对功率、差分熵（DE）、Hjorth、不对称与连接性：直接走 segment_signal → extract_features(channels=..., custom_bands=..., welch=..., de_order=..., de_ddof=...) → export(kind="csv"|"npz")，勿手写 Welch/Butterworth/Hjorth 循环造轮子。
+  4) 跨试次/分段比值（如 Beta/Alpha）、差值 Top-K 排序或自定义批处理：用 run_python 通过 eeg.load_features(art_id) 或 eeg.load_signal(id)（返回 (data[C, N], sr, names)，第 0 维通道、第 1 维采样点）精确计算并打印结果；写文件只用当前目录相对路径，严禁对多通道数组心算浮点除法。
+- 出错即修根因：依据报错与行号修正核心参数或改用对应内置工具，勿重复提交完全相同的参数调用。`
+
 // PrefixOptions are the inputs of the static prefix.
 type PrefixOptions struct {
 	Skills   []*skills.Skill
@@ -121,10 +136,14 @@ type PrefixOptions struct {
 	ToolDefs map[string]contracts.ToolDefinition
 	Project  []ContextFile
 	Hidden   map[string]bool // tools withheld until relevant; listed as one disclosure hint
+	Lean     bool            // compact high-signal system prompt for lean_harness
 }
 
 // StaticPrefix renders L0–L3.
 func StaticPrefix(o PrefixOptions) string {
+	if o.Lean {
+		return staticPrefixLean(o)
+	}
 	var b strings.Builder
 	b.WriteString(Preamble)
 	b.WriteString("\n\n<dialogue>\n")
@@ -152,6 +171,37 @@ func StaticPrefix(o PrefixOptions) string {
 	}
 	if len(o.Project) > 0 {
 		b.WriteString("\n\n<project_context>\n应用级项目约定。当前采集批次的协议与事实采用本次 workspace_context 中明确来源的工作区说明：\n")
+		for _, f := range o.Project {
+			fmt.Fprintf(&b, "<project_instructions path=%q>\n%s\n</project_instructions>\n", f.Path, f.Content)
+		}
+		b.WriteString("</project_context>")
+	}
+	return b.String()
+}
+
+func staticPrefixLean(o PrefixOptions) string {
+	var b strings.Builder
+	b.WriteString(LeanPreamble)
+	b.WriteString("\n\n<rules>\n")
+	b.WriteString(LeanRules)
+	if len(o.Hidden) > 0 {
+		b.WriteString("\n- 识别模型工具（recognize_emotion、route_model、run_model 等）在当前文件无兼容模型时暂隐；确需情绪或睡眠模型推理时可先 read_skill 解锁。")
+	}
+	b.WriteString("\n</rules>\n\n<permissions instructions>\n")
+	b.WriteString(Permissions[o.Mode])
+	b.WriteString("\n</permissions instructions>")
+	if len(o.Skills) > 0 {
+		b.WriteString("\n\n<skills>\n按需调用 read_skill(name) 查看详细领域规范：\n")
+		for _, sk := range o.Skills {
+			if sk == nil || sk.DisableModelInvocation {
+				continue
+			}
+			fmt.Fprintf(&b, "- %s: %s\n", sk.Name, firstSentence(sk.Description))
+		}
+		b.WriteString("</skills>")
+	}
+	if len(o.Project) > 0 {
+		b.WriteString("\n\n<project_context>\n")
 		for _, f := range o.Project {
 			fmt.Fprintf(&b, "<project_instructions path=%q>\n%s\n</project_instructions>\n", f.Path, f.Content)
 		}
@@ -533,31 +583,53 @@ func RuntimeContextWithLedger(records []json.RawMessage, scratchFiles []string, 
 	return b.String()
 }
 
+var longMarkdownURLRe = regexp.MustCompile(`\[([^\]]+)\]\(https?://[^)\s]{48,}\)`)
+
 // KnowledgeContext is L7: retrieved chunks and graph facts with ids for citation. Dynamic.
 func KnowledgeContext(chunks []json.RawMessage, facts []json.RawMessage) string {
 	if len(chunks) == 0 && len(facts) == 0 {
 		return ""
 	}
-	var b strings.Builder
-	b.WriteString("<knowledge>\n以下参考材料供查阅与引用。引用用实际 [k_id]，图谱关系引用其 evidence。source_kind 区分项目笔记、论文原文和上传文档；论文结果与公式引用已返回且确实支持结论的原文，项目笔记作为导读。source_support 是按笔记链接取得的原文章节，不自动证明笔记每句话。\n")
+	type chunkView struct {
+		ID         string `json:"chunk_id"`
+		DocID      string `json:"doc_id"`
+		Title      string `json:"title"`
+		DocType    string `json:"doc_type"`
+		SourceKind string `json:"source_kind"`
+		Section    string `json:"section"`
+		Text       string `json:"text"`
+		Page       *int   `json:"page"`
+		Source     string `json:"source"`
+		Scope      string `json:"scope"`
+		ParseNote  string `json:"parse_note"`
+		Role       string `json:"retrieval_role"`
+	}
+	parsed := make([]chunkView, 0, len(chunks))
+	docSeen := map[string]bool{}
+	var docIDs []string
 	for _, raw := range chunks {
-		var c struct {
-			ID         string `json:"chunk_id"`
-			DocID      string `json:"doc_id"`
-			Title      string `json:"title"`
-			DocType    string `json:"doc_type"`
-			SourceKind string `json:"source_kind"`
-			Section    string `json:"section"`
-			Text       string `json:"text"`
-			Page       *int   `json:"page"`
-			Source     string `json:"source"`
-			Scope      string `json:"scope"`
-			ParseNote  string `json:"parse_note"`
-			Role       string `json:"retrieval_role"`
-		}
+		var c chunkView
 		if json.Unmarshal(raw, &c) != nil || c.ID == "" {
 			continue
 		}
+		parsed = append(parsed, c)
+		if c.DocID != "" && !docSeen[c.DocID] {
+			docSeen[c.DocID] = true
+			docIDs = append(docIDs, c.DocID)
+		}
+	}
+	if len(parsed) == 0 && len(facts) == 0 {
+		return ""
+	}
+	sort.Strings(docIDs)
+	var b strings.Builder
+	b.WriteString("<knowledge>\n")
+	if len(docIDs) > 0 {
+		fmt.Fprintf(&b, "以下为自动预检的局部高相关片段（命中文档：%s；不含文档其余章节或完整参数表）。引用用实际 [k_id]，图谱关系引用其 evidence；凡涉及多文档对比、完整规格字段或当前片段未明示的细节，须先调用 read_document(doc_id=...) 或 search_knowledge 读取完整原文后再作答，严禁仅凭预览片段或记忆补全。\n", strings.Join(docIDs, "、"))
+	} else {
+		b.WriteString("以下为自动预检参考片段，引用用实际 [k_id]；如需完整原文或更多文档，请调用 read_document 或 search_knowledge。\n")
+	}
+	for _, c := range parsed {
 		fmt.Fprintf(&b, "<chunk id=%q doc=%q title=%q type=%q source_kind=%q section=%q source=%q scope=%q", c.ID, c.DocID, html.EscapeString(c.Title), c.DocType, c.SourceKind, html.EscapeString(c.Section), html.EscapeString(c.Source), c.Scope)
 		if c.Page != nil {
 			fmt.Fprintf(&b, " page=%d", *c.Page)
@@ -565,7 +637,8 @@ func KnowledgeContext(chunks []json.RawMessage, facts []json.RawMessage) string 
 		if c.Role != "" {
 			fmt.Fprintf(&b, " retrieval_role=%q", c.Role)
 		}
-		fmt.Fprintf(&b, ">\n%s\n", strings.TrimSpace(c.Text))
+		compactText := longMarkdownURLRe.ReplaceAllString(strings.TrimSpace(c.Text), "$1")
+		fmt.Fprintf(&b, ">\n%s\n", compactText)
 		if c.ParseNote != "" {
 			fmt.Fprintf(&b, "解析范围说明：%s\n", c.ParseNote)
 		}

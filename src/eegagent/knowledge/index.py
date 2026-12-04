@@ -241,7 +241,32 @@ class KnowledgeIndex:
                                                for j in range(len(cands))]), key=lambda p: -p[1])
                     cands = [i for i, _ in pairs]
                     scores = {i: b for i, b in pairs}
-        top = cands[: max(1, min(int(k), 10))]
+        limit = max(1, min(int(k), 10))
+        if limit >= 3 and len(cands) > limit:
+            # Gentle document-diversity pass: avoid letting one multi-section document monopolize
+            # all top-k slots when another strongly matched document is present in cands.
+            per_doc_cap = max(1, (limit + 1) // 2)
+            best_score = scores[cands[0]] if cands else 0.0
+            min_div_score = best_score * 0.45
+            top: list[int] = []
+            doc_counts: dict[str, int] = {}
+            deferred: list[int] = []
+            for idx_c in cands:
+                did = self.chunks[idx_c].doc_id
+                if doc_counts.get(did, 0) < per_doc_cap and (not top or scores[idx_c] >= min_div_score):
+                    top.append(idx_c)
+                    doc_counts[did] = doc_counts.get(did, 0) + 1
+                    if len(top) >= limit:
+                        break
+                else:
+                    deferred.append(idx_c)
+            if len(top) < limit:
+                for idx_c in deferred:
+                    top.append(idx_c)
+                    if len(top) >= limit:
+                        break
+        else:
+            top = cands[:limit]
         rows = [{**self.chunks[i].row(round(scores[i], 4)), "retrieval_role": "match"} for i in top]
 
         linked_sources = []

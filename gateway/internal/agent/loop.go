@@ -230,6 +230,7 @@ type Config struct {
 	DisablePreflightContract bool
 	DisableEvidenceLedger    bool
 	DisableDAGInvalidation   bool
+	LeanPrompt               bool
 	HiddenTools              func(s *Session) map[string]bool
 }
 
@@ -520,7 +521,11 @@ func requestMessages(cfg Config, s *Session, system string, resuming bool) []llm
 	if !cfg.DisablePreflightContract {
 		contractCtx = preprocessingContext(s)
 	}
-	latest := llm.Message{Role: "user", Content: "<latest_context>\n内部参考：当前工作区协议、文件与产物状态。继续处理最近的用户请求，按对话表达规则组织回复。\n" + cfg.FileCtxFn(s) + planContext(s) + contractCtx + publicProgressContext(s) + "\n</latest_context>"}
+	progressCtx := ""
+	if !cfg.LeanPrompt {
+		progressCtx = publicProgressContext(s)
+	}
+	latest := llm.Message{Role: "user", Content: "<latest_context>\n内部参考：当前工作区协议、文件与产物状态。继续处理最近的用户请求，按对话表达规则组织回复。\n" + cfg.FileCtxFn(s) + planContext(s) + contractCtx + progressCtx + "\n</latest_context>"}
 	if !isCrossModelVision(cfg) {
 		var imgs []llm.ImageInput
 		for _, manifest := range s.Manifests {
@@ -627,6 +632,112 @@ func parseToolErrorMessage(raw string) (bool, string, string) {
 	return failed, code, msg
 }
 
+// HasActiveKnowledgeLookup reports whether the model already executed a successful
+// search_knowledge or read_document call in the current run, avoiding redundant
+// re-injection of the initial Turn-1 <knowledge> preview on subsequent turns.
+func (s *Session) HasActiveKnowledgeLookup() bool {
+	if s == nil {
+		return false
+	}
+	for i := s.runStart; i < len(s.Messages); i++ {
+		m := s.Messages[i]
+		if m.Role != "tool" || (m.Name != "read_document" && m.Name != "search_knowledge") {
+			continue
+		}
+		if failed, _, _, _ := harness.ParseErrorPayload(m.Content); !failed {
+			return true
+		}
+	}
+	return false
+}
+
+var deduplicableTools = map[string]bool{
+	"segment_signal":   true,
+	"extract_features": true,
+	"preprocess":       true,
+	"inspect_record":   true,
+	"analyze_signal":   true,
+	"read_document":    true,
+	"search_knowledge": true,
+	"clean_artifacts":  true,
+}
+
+// identicalSuccesses counts prior-turn successful executions of the exact same deterministic tool+args
+// in the current run and collects any artifact/manifest IDs already produced by them.
+// Calls belonging to the current assistant turn are excluded so same-turn batches are never disrupted.
+func (s *Session) identicalSuccesses(c ToolCall) (int, []string) {
+	if !deduplicableTools[c.Name] {
+		return 0, nil
+	}
+	want := canonicalArgs(c.Args)
+	// Exclude the latest assistant message (current turn's own tool batch).
+	endIdx := len(s.Messages)
+	for i := len(s.Messages) - 1; i >= s.runStart; i-- {
+		if s.Messages[i].Role == "assistant" {
+			endIdx = i
+			break
+		}
+	}
+	calls := map[string]bool{}
+	count := 0
+	seenID := map[string]bool{}
+	var ids []string
+	for i := s.runStart; i < endIdx; i++ {
+		message := s.Messages[i]
+		for _, call := range message.ToolCalls {
+			if call.ID != c.ID && call.Function.Name == c.Name && canonicalArgs(json.RawMessage(call.Function.Arguments)) == want {
+				calls[call.ID] = true
+			}
+		}
+		if message.Role != "tool" || !calls[message.ToolCallID] {
+			continue
+		}
+		if failed, _, _, _ := harness.ParseErrorPayload(message.Content); failed {
+			continue
+		}
+		count++
+		for _, id := range referenceID.FindAllString(message.Content, -1) {
+			if !seenID[id] {
+				seenID[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	return count, ids
+}
+
+func repeatedSuccessPayload(toolName string, count int, ids []string) (json.RawMessage, bool) {
+	idHint := ""
+	if len(ids) > 0 {
+		if len(ids) > 6 {
+			ids = ids[:6]
+		}
+		idHint = "已有产物/编号：" + strings.Join(ids, "、") + "。"
+	}
+	if count >= 2 {
+		msg := fmt.Sprintf("%s 已用完全相同的参数在本次请求中成功执行 %d 次，此次未重复执行。%s请立即复用已有结果进入下一步计算或给出最终回答，切勿继续重复调用。", toolName, count, idHint)
+		return errResultWithCategory("repeated_call", msg, harness.ErrCatInvalidArgs), true
+	}
+	body, _ := json.Marshal(map[string]any{
+		"status":       "ok",
+		"reused":       true,
+		"artifact_ids": ids,
+		"note":         fmt.Sprintf("该完全相同的 %s 调用已在本轮成功执行，无需重复运行。%s请直接复用已有产物进入下一步（如 extract_features / run_python / 输出最终回答）。", toolName, idHint),
+	})
+	return body, false
+}
+
+func (s *Session) countPriorEmptySliceWarnings() int {
+	n := 0
+	for i := s.runStart; i < len(s.Messages); i++ {
+		m := s.Messages[i]
+		if m.Role == "tool" && m.Name == "run_python" && strings.Contains(m.Content, "Mean of empty slice") {
+			n++
+		}
+	}
+	return n
+}
+
 func (s *Session) identicalFailures(c ToolCall) (int, harness.ErrorCategory, string) {
 	want := canonicalArgs(c.Args)
 	calls := map[string]bool{}
@@ -719,6 +830,7 @@ func recordGuardFailureInLedger(cfg Config, s *Session, c ToolCall, code string,
 		Succeeded:        false,
 		ErrorCode:        code,
 		ErrorCategory:    cat,
+		ErrorMessage:     firstLine(msg, 180),
 		ErrorFingerprint: harness.ErrorFingerprint(c.Name, code, msg),
 	}, nil)
 }
@@ -751,6 +863,12 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 		emit(Event{Type: "tool_execution_start", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Args: c.Args})
 		emit(Event{Type: "tool_execution_end", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Result: result, IsError: true})
 		return result, true
+	}
+	if scount, ids := s.identicalSuccesses(c); scount >= 1 {
+		result, isErr := repeatedSuccessPayload(c.Name, scount, ids)
+		emit(Event{Type: "tool_execution_start", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Args: c.Args})
+		emit(Event{Type: "tool_execution_end", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Result: result, IsError: isErr})
+		return result, isErr
 	}
 	if cfg.Hooks.PrepareTool != nil && !cfg.DisablePreflightContract {
 		prepared, err := cfg.Hooks.PrepareTool(ctx, s, c)
@@ -866,6 +984,13 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 		}
 	}
 
+	if c.Name == "run_python" && !isErr && strings.Contains(string(result), "Mean of empty slice") {
+		if s.countPriorEmptySliceWarnings() >= 1 {
+			msg := "run_python 连续出现 RuntimeWarning: Mean of empty slice（常见原因：eeg.load_signal 返回 [C, N]，第 0 维为通道、第 1 维为采样点，误按 axis=0 切分或转置）；请先打印 data.shape 修正维度，或改用内置 segment_signal + extract_features。"
+			result = errResultWithCategory("empty_slice_warning", msg, harness.ErrCatExecutionFailed)
+			isErr = true
+		}
+	}
 	presentation := result
 	if cfg.Hooks.AfterTool != nil {
 		result, isErr = cfg.Hooks.AfterTool(ctx, s, c, result, isErr)
@@ -890,7 +1015,7 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 		}
 		if isErr {
 			_, code, cat, msg := harness.ParseErrorPayload(string(result))
-			rec.ErrorCode, rec.ErrorCategory, rec.ErrorFingerprint = code, cat, harness.ErrorFingerprint(c.Name, code, msg)
+			rec.ErrorCode, rec.ErrorCategory, rec.ErrorMessage, rec.ErrorFingerprint = code, cat, firstLine(msg, 180), harness.ErrorFingerprint(c.Name, code, msg)
 		}
 		s.EvidenceLedger().Append(rec, nodes)
 	}
@@ -1095,6 +1220,12 @@ func executeParallelReadonlyBatch(ctx context.Context, cfg Config, s *Session, c
 				result:       errResultWithCategory("repeated_failure", fmt.Sprintf("%s 已用完全相同的参数在本次请求中失败 %d 次，此次未执行。上次错误：%s。重复调用不会得到不同结果：按错误修改参数、换用其他工具或方法，确实无法完成时向用户说明原因。", c.Name, count, last), cat),
 				isErr:        true,
 			}
+			continue
+		}
+		if scount, ids := s.identicalSuccesses(c); scount >= 1 {
+			res, isE := repeatedSuccessPayload(c.Name, scount, ids)
+			messageEmit(Event{Type: "tool_execution_start", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Args: c.Args})
+			outcomes[i] = outcome{shortCircuit: true, result: res, isErr: isE}
 			continue
 		}
 		if cfg.Hooks.PrepareTool != nil && !cfg.DisablePreflightContract {

@@ -19,7 +19,11 @@ import (
 
 type llmMessages = llm.Message
 
-const maxToolResultChars = 12000
+const (
+	maxToolResultChars   = 12000
+	autoRetrieveMaxChars = 4800
+	autoRetrieveK        = 3
+)
 
 var fileRefTagRe = regexp.MustCompile(`(?s)<file_references>.*?</file_references>`)
 
@@ -70,7 +74,7 @@ func BuildWithOptions(all map[string]contracts.ToolDefinition, storageDir string
 				return nil
 			}
 			last := strings.TrimSpace(fileRefTagRe.ReplaceAllString(lastUserText(s.Messages), ""))
-			if last == "" || !needsKnowledge(last) {
+			if last == "" || !shouldAutoRetrieve(s, last) {
 				s.Knowledge, s.KnowledgeFacts, s.KnowledgeQuery = nil, nil, ""
 				s.KnowledgeUpdated = false
 				return nil
@@ -82,7 +86,7 @@ func BuildWithOptions(all map[string]contracts.ToolDefinition, storageDir string
 			if q == s.KnowledgeQuery {
 				return nil
 			}
-			res, err := retrieve(ctx, q, 4, s.ID)
+			res, err := retrieve(ctx, q, autoRetrieveK, s.ID)
 			if err != nil || res == nil {
 				s.Knowledge, s.KnowledgeFacts, s.KnowledgeQuery = nil, nil, ""
 				s.KnowledgeUpdated = false
@@ -94,7 +98,7 @@ func BuildWithOptions(all map[string]contracts.ToolDefinition, storageDir string
 				return nil
 			}
 			body, _ := json.Marshal(res)
-			_ = json.Unmarshal(budgetRetrieval(body, maxToolResultChars), res)
+			_ = json.Unmarshal(budgetRetrieval(body, autoRetrieveMaxChars), res)
 			s.KnowledgeQuery = q
 			s.Knowledge = res.Chunks
 			s.RememberSources(res.Chunks)
@@ -319,6 +323,11 @@ func BuildWithOptions(all map[string]contracts.ToolDefinition, storageDir string
 					_, code, cat, msg := harness.ParseErrorPayload(string(result))
 					rec.ErrorCode = code
 					rec.ErrorCategory = cat
+					shortMsg := strings.TrimSpace(strings.SplitN(msg, "\n", 2)[0])
+					if runes := []rune(shortMsg); len(runes) > 180 {
+						shortMsg = string(runes[:180]) + "…"
+					}
+					rec.ErrorMessage = shortMsg
 					rec.ErrorFingerprint = harness.ErrorFingerprint(c.Name, code, msg)
 					if !allowPartial {
 						var corruptedOnly []*harness.ArtifactNode
@@ -432,6 +441,25 @@ func lastUserText(msgs []llmMessages) string {
 		return t
 	}
 	return ""
+}
+
+func shouldAutoRetrieve(s *agent.Session, text string) bool {
+	if !needsKnowledge(text) {
+		return false
+	}
+	// When concrete signal files are uploaded, skip passive upfront chunk injection on
+	// imperative computation specifications that merely contain specification words ("定义"/"公式")
+	// without asking a conceptual, literature, or feasibility question. Explicit tools
+	// (search_knowledge / read_document) remain available on demand.
+	if s != nil && len(s.Manifests) > 0 {
+		imperativeDataExec := mentionsAny(text, "对上传", "已上传", ".npy", ".edf", ".bdf", ".mat", "窗长", "步长", "重采样", "带通滤波", "陷波", "导出", "保存处理后的", "计算全部", "找出 top", "top-3")
+		explicitKnowledgeAsk := mentionsAny(text, "什么是", "为什么", "为何", "原理", "文献", "论文", "依据", "区别", "怎么选", "如何选择", "怎么解释", "可行", "能否", "能不能",
+			"what is", "why ", "literature", "paper", "citation", "difference between", "how to choose", "feasible")
+		if imperativeDataExec && !explicitKnowledgeAsk {
+			return false
+		}
+	}
+	return true
 }
 
 func needsKnowledge(text string) bool {

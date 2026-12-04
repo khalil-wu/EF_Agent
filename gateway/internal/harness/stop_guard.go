@@ -88,7 +88,7 @@ func EvaluateStop(state *StopHookState, ranToolsSinceLastBlock bool, decision St
 // Domain-agnostic drop-off / unexecuted-promise detectors.
 // Note: waitOnUserClauseRe replaces the former bare "后" pattern that falsely exempted phrases like "处理后的结果".
 var (
-	deferredActionRe = regexp.MustCompile(`(?i)(我先|我将|我会|我准备|接下来我|接下来将|下面我|现在我|下一步我将|我来|将对|先对|请稍候|将在下一轮|let me|first,? i'll|i will)[^。.\n]{0,48}(绘制|画|计算|处理|生成|执行|检查|读取|运行|分析|导出|分段|提取|比较|修正|重新|输出|继续|plot|compute|calculat|run|process|generat|fix)`)
+	deferredActionRe = regexp.MustCompile(`(?i)(我先|我将|我会|我准备|接下来我|接下来将|下面我|现在我|下一步我将|我来|我先对|我将对|请稍候|将在下一轮|let me|first,? i'll|i will)[^。.\n]{0,48}(绘制|画|计算|处理|生成|执行|检查|读取|运行|分析|导出|分段|提取|比较|修正|重新|输出|继续|plot|compute|calculat|run|process|generat|fix)`)
 
 	selfStagedPlanHeaderRe = regexp.MustCompile(`(?i)(?:^|\n)\s*(?:\*\*)?(?:工作计划|分析计划|执行计划|计划|plan)(?:\*\*)?\s*[：:]\s*[^\n]{4,140}(?:生成|计算|分段|切窗|提取|滤波|重采样|导出|绘制|比较|检查|segment|extract|filter|compute)`)
 
