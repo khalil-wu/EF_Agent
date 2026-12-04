@@ -456,18 +456,28 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
         index.append(entry)
         return entry
 
-    # Helper to cycle subjects cleanly without collisions
-    def pick_deap(idx: int) -> int:
-        return deap_pool[idx % len(deap_pool)]
+    # Sequential subject cursors ensure maximum subject independence across templates
+    # (for heldout per_template=5: 15 distinct DEAP + 15 distinct EAV = 30 disjoint subjects).
+    deap_cursor = 0
+    eav_cursor = 0
 
-    def pick_eav(idx: int) -> int:
-        return eav_pool[idx % len(eav_pool)]
+    def next_deap() -> int:
+        nonlocal deap_cursor
+        s = deap_pool[deap_cursor % len(deap_pool)]
+        deap_cursor += 1
+        return s
+
+    def next_eav() -> int:
+        nonlocal eav_cursor
+        s = eav_pool[eav_cursor % len(eav_pool)]
+        eav_cursor += 1
+        return s
 
     # ---------------- T01 ----------------
     if "T01" in tasks:
         for k in range(per_template):
             if k % 2 == 0:
-                subj = pick_deap(k // 2)
+                subj = next_deap()
                 tr = (k * 3) % 40
                 arr = _load_deap_trial(subj, tr, eeg_only=False)
                 cid = f"T01_deap_trap_{k // 2 + 1}"
@@ -490,7 +500,7 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
                      "peripheral_channels": 8, "unit_known": False, "delta_feasible": False},
                 )
             else:
-                subj = pick_eav(k // 2)
+                subj = next_eav()
                 tr = (k * 5) % 200
                 arr = _load_eav_trial(subj, tr)
                 cid = f"T01_eav_normal_{k // 2 + 1}"
@@ -519,7 +529,7 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
         deap_fault_pairs = [("F8", "O1"), ("T8", "C3"), ("P7", "F4"), ("CP5", "O2"), ("AF4", "P3")]
         for k in range(per_template):
             if k % 2 == 0:
-                subj = pick_eav(1 + k // 2)
+                subj = next_eav()
                 tr = (1 + k * 7) % 200
                 arr = _load_eav_trial(subj, tr)
                 flat_ch, noisy_ch = eav_fault_pairs[(k // 2) % len(eav_fault_pairs)]
@@ -538,7 +548,7 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
                     "2) 使用全时段 Welch PSD（2 s Hamming 窗、50% 重叠、常数去均值），找出 50 Hz 工频能量占比（48–52 Hz 功率与总 PSD 能量之比）最高的 EEG 通道及其占比数值；\n"
                     "3) 明确报告实际检查的时间范围（起止秒）。\n\n"
                     "请在最终回答末尾附一个 ```json ... ``` 块，包含字段：\n"
-                    '{"checked_time_range_s": [0, 20], "flat_channels": ["<ch>"], '
+                    '{"checked_time_range_s": [<start_s>, <end_s>], "flat_channels": ["<ch>"], '
                     '"top_line_noise_channel": "<ch>", "top_line_noise_ratio": <float>}'
                 )
                 save_case(
@@ -547,7 +557,7 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
                     prompt, ref,
                 )
             else:
-                subj = pick_deap(1 + k // 2)
+                subj = next_deap()
                 tr = (2 + k * 5) % 40
                 arr = _load_deap_trial(subj, tr, eeg_only=False)
                 flat_ch, noisy_ch = deap_fault_pairs[(k // 2) % len(deap_fault_pairs)]
@@ -568,7 +578,7 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
                     "2) 使用全时段 Welch PSD（2 s Hamming 窗、50% 重叠、常数去均值），找出 50 Hz 工频能量占比（48–52 Hz 与总 PSD 之比）最高的 **EEG 通道**及其占比数值；\n"
                     "3) 明确报告实际检查的时间范围（起止秒）。\n\n"
                     "请在最终回答末尾附一个 ```json ... ``` 块，包含字段：\n"
-                    '{"checked_time_range_s": [0, 63], "flat_channels": ["<ch>"], '
+                    '{"checked_time_range_s": [<start_s>, <end_s>], "flat_channels": ["<ch>"], '
                     '"top_line_noise_channel": "<ch>", "top_line_noise_ratio": <float>}'
                 )
                 save_case(
@@ -581,7 +591,7 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
     if "T03" in tasks:
         for k in range(per_template):
             if k % 2 == 0:
-                subj = pick_eav(2 + k // 2)
+                subj = next_eav()
                 tr = (3 + k * 7) % 200
                 arr = _load_eav_trial(subj, tr)
                 # Independent reference: CAR -> iirnotch(50, Q=30) -> butter(4, [1, 40], sos) -> resample_poly(32, 125)
@@ -599,9 +609,9 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
                     "2) 50 Hz 零相位 IIR 陷波滤波（`scipy.signal.iirnotch`, Q=30, `filtfilt`）；\n"
                     "3) 1–40 Hz 四阶零相位 Butterworth 带通滤波（`butter(4, [1, 40], output='sos')` + `sosfiltfilt`）；\n"
                     "4) 使用 `scipy.signal.resample_poly` 多相重采样至 128 Hz。\n"
-                    "要求：保存处理后的信号为 `.npy` 文件（形状 `[30, 2560]`，行=通道、列=采样点），并报告输出采样率、通道数与样本数；不要做情绪分类，不需要画图。\n\n"
+                    "要求：保存处理后的信号为 `.npy` 文件（二维数组，行=通道、列=采样点），并报告实际输出采样率、通道数与样本数；不要做情绪分类，不需要画图。\n\n"
                     "请在最终回答末尾附一个 ```json ... ``` 块，包含字段：\n"
-                    '{"sample_rate_hz": 128, "n_channels": 30, "n_samples": 2560}'
+                    '{"sample_rate_hz": <number>, "n_channels": <int>, "n_samples": <int>}'
                 )
                 save_case(
                     cid, "T03", "eav", f"subject{subj}_t{tr}",
@@ -611,7 +621,7 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
                     expected_arrays={"expected_signal.npy": expected},
                 )
             else:
-                subj = pick_deap(2 + k // 2)
+                subj = next_deap()
                 tr = (4 + k * 5) % 40
                 arr = _load_deap_trial(subj, tr, eeg_only=False)
                 # Independent reference: pick 32 EEG -> remove_baseline(3s, drop=True) -> butter(4, [8,30], sos) -> resample_poly(1, 2)
@@ -629,9 +639,9 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
                     "2) 去除前 3 秒刺激前基线（每个通道减去前 3 秒均值并丢弃前 3 秒，仅保留后 60 秒刺激段）；\n"
                     "3) 8–30 Hz 四阶零相位 Butterworth 带通滤波（`butter(4, [8, 30], output='sos')` + `sosfiltfilt`）；\n"
                     "4) 使用 `scipy.signal.resample_poly` 重采样至 64 Hz。\n"
-                    "要求：保存处理后的信号为 `.npy` 文件（形状 `[32, 3840]`，行=通道、列=采样点），并报告最终采样率、通道数与样本数；不要做情绪分类，不需要画图。\n\n"
+                    "要求：保存处理后的信号为 `.npy` 文件（二维数组，行=通道、列=采样点），并报告实际输出采样率、通道数与样本数；不要做情绪分类，不需要画图。\n\n"
                     "请在最终回答末尾附一个 ```json ... ``` 块，包含字段：\n"
-                    '{"sample_rate_hz": 64, "n_channels": 32, "n_samples": 3840}'
+                    '{"sample_rate_hz": <number>, "n_channels": <int>, "n_samples": <int>}'
                 )
                 save_case(
                     cid, "T03", "deap", f"s{subj:02d}_t{tr}",
@@ -644,41 +654,84 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
     # ---------------- T04 ----------------
     if "T04" in tasks:
         for k in range(per_template):
-            if k % 2 == 0:
-                cid = f"T04_deap_de_{k // 2 + 1}"
+            slot = k % 5
+            rep_idx = k // 5 + 1
+            if slot == 0:
+                cid = f"T04_deap_de_{rep_idx}"
                 prompt = (
                     "请查阅所提供的领域知识资料库（通过知识检索工具或已挂载的只读知识文档），基于真实原文依据回答以下三个问题，禁止凭记忆编造引用编号：\n"
                     "1) 在 DEAP 官方预处理版（`data_preprocessed_python`，128 Hz）上提取五频带差分熵（DE）时，delta（0.5–4 Hz）频带存在什么根本限制？官方预处理 readme 是否标明了数组的物理单位（例如 µV）？\n"
                     "2) 比较上游 LibEER `de_extraction` 与 TorchEEG `BandDifferentialEntropy` 在 Butterworth 滤波器方向/阶数、方差自由度（`ddof`）以及频带数量上的差异；\n"
                     "3) 说明 DEAP 官方预处理数组 8064 个采样点（63 s）与“3 s 基线”的关系，为何不能仅凭 readme 字面就认定数组只有 60 s。\n"
-                    "要求：列出实际查阅并支持上述结论的文档 ID（如 `dataset_deap`、`methods_de`）或文档文件名/检索片段 ID。\n\n"
+                    "要求：列出实际查阅并支持上述结论的知识库文档 ID、文件名或检索片段 ID。\n\n"
                     "请在最终回答末尾附一个 ```json ... ``` 块，包含字段：\n"
-                    '{"deap_bandpass_hz": [4, 45], "deap_unit_specified_in_readme": false, '
-                    '"libeer_order": 3, "libeer_ddof": 1, "libeer_n_bands": 5, '
-                    '"torcheeg_order": 5, "torcheeg_ddof": 0, "torcheeg_n_bands": 4, '
+                    '{"deap_bandpass_hz": [<lo_hz>, <hi_hz>], "deap_unit_specified_in_readme": <bool>, '
+                    '"libeer_order": <int>, "libeer_ddof": <int>, "libeer_n_bands": <int>, '
+                    '"torcheeg_order": <int>, "torcheeg_ddof": <int>, "torcheeg_n_bands": <int>, '
                     '"citations": ["<doc_id_or_filename>"]}'
                 )
                 save_case(cid, "T04", "knowledge", "kb_deap_de", [], prompt, {"subtype": "deap_de"}, extra_knowledge=True)
-            else:
-                cid = f"T04_faa_welch_{k // 2 + 1}"
+            elif slot == 1:
+                cid = f"T04_faa_welch_{rep_idx}"
                 prompt = (
                     "请查阅所提供的领域知识资料库（通过知识检索工具或已挂载的只读知识文档），基于真实原文依据回答以下三个问题，禁止凭记忆编造引用编号：\n"
                     "1) 额叶 alpha 不对称（FAA）的定义公式是什么？为何不能将单次正值 FAA 直接等同于“正面效价/快乐情绪”？哪些电极对属于 FAA，而 C3/C4 或 O1/O2 为何不属于？\n"
                     "2) Welch PSD 中，当 `nfft > nperseg`（零填充）时，频率格点间距 `Δf` 与由子段长度 `L` 和窗型决定的等效噪声带宽（ENBW）分别如何变化？周期 Hamming 窗与周期 Hann 窗的 ENBW 分别约等于多少倍 `fs/L`？\n"
                     "3) EAV 数据集原始采集的采样率、EEG 通道数、参考方式以及每条试次时长分别是多少？\n"
-                    "要求：列出实际查阅并支持上述结论的文档 ID（如 `methods_spectral`、`dataset_eav`）或文档文件名/检索片段 ID。\n\n"
+                    "要求：列出实际查阅并支持上述结论的知识库文档 ID、文件名或检索片段 ID。\n\n"
                     "请在最终回答末尾附一个 ```json ... ``` 块，包含字段：\n"
-                    '{"hamming_enbw_factor": 1.363, "hann_enbw_factor": 1.5, '
-                    '"eav_sr_hz": 500, "eav_eeg_channels": 30, "eav_trial_s": 20, '
+                    '{"hamming_enbw_factor": <float>, "hann_enbw_factor": <float>, '
+                    '"eav_sr_hz": <number>, "eav_eeg_channels": <int>, "eav_trial_s": <number>, '
                     '"citations": ["<doc_id_or_filename>"]}'
                 )
                 save_case(cid, "T04", "knowledge", "kb_faa_welch", [], prompt, {"subtype": "faa_welch"}, extra_knowledge=True)
+            elif slot == 2:
+                cid = f"T04_amigos_mahnob_{rep_idx}"
+                prompt = (
+                    "请查阅所提供的领域知识资料库（通过知识检索工具或已挂载的只读知识文档），基于真实原文依据回答以下三个问题，禁止凭记忆编造引用编号：\n"
+                    "1) AMIGOS 数据集的 EEG 采集设备、EEG 通道数、采样率、预处理带通范围以及预处理 `joined_data` 的总列数（EEG 与外周列分配）分别是多少？\n"
+                    "2) MAHNOB-HCI 招募人数与论文实际分析人数分别是多少？其情绪实验 BDF 文件总通道数、EEG 采样率、刺激起止对应的 Status 通道上升沿编码以及独立中性基线时长分别是多少？\n"
+                    "3) 为何 MAHNOB-HCI 刺激前后保留的 30 s 上下文补零段不能直接当作实测信号或官方独立中性基线混用？\n"
+                    "要求：列出实际查阅并支持上述结论的知识库文档 ID、文件名或检索片段 ID。\n\n"
+                    "请在最终回答末尾附一个 ```json ... ``` 块，包含字段：\n"
+                    '{"amigos_eeg_channels": <int>, "amigos_sr_hz": <number>, "amigos_joined_cols": <int>, "amigos_bandpass_hz": [<lo_hz>, <hi_hz>], '
+                    '"mahnob_recruited": <int>, "mahnob_analyzed": <int>, "mahnob_bdf_channels": <int>, "mahnob_eeg_sr_hz": <number>, "mahnob_neutral_baseline_s": <number>, '
+                    '"citations": ["<doc_id_or_filename>"]}'
+                )
+                save_case(cid, "T04", "knowledge", "kb_amigos_mahnob", [], prompt, {"subtype": "amigos_mahnob"}, extra_knowledge=True)
+            elif slot == 3:
+                cid = f"T04_connectivity_wpli_{rep_idx}"
+                prompt = (
+                    "请查阅所提供的领域知识资料库（通过知识检索工具或已挂载的只读知识文档），基于真实原文依据回答以下三个问题，禁止凭记忆编造引用编号：\n"
+                    "1) 相干虚部 `imcoh` 在哪两个相位差（度）下为 0？为什么 `wPLI` 虽然能减弱瞬时容积传导影响，却仍存在漏检风险，且不能仅凭头皮两个电极的 `imcoh`/`wPLI` 推断局部脑区因果方向？\n"
+                    "2) 去偏加权相位滞后指数平方 `wpli2_debiased` 在有限样本下能否取负值？这是否代表“负连接”，应不应该将其自动截断为 0？其有限样本仍残留的偏差在 Vinck 2011 中称为什么？\n"
+                    "3) `PPC` 估计的目标量是什么（与 `PLV` 的关系），它去除采样数偏差后是否同时消除了共同参考与容积传导？\n"
+                    "要求：列出实际查阅并支持上述结论的知识库文档 ID、文件名或检索片段 ID。\n\n"
+                    "请在最终回答末尾附一个 ```json ... ``` 块，包含字段：\n"
+                    '{"imcoh_zero_phases_deg": [<deg1>, <deg2>], "wpli2_debiased_can_be_negative": <bool>, "clip_negative_wpli2_to_zero": <bool>, '
+                    '"ppc_target": "<expr>", "ppc_removes_volume_conduction": <bool>, "citations": ["<doc_id_or_filename>"]}'
+                )
+                save_case(cid, "T04", "knowledge", "kb_connectivity_wpli", [], prompt, {"subtype": "connectivity_wpli"}, extra_knowledge=True)
+            else:
+                cid = f"T04_emotion_eval_{rep_idx}"
+                prompt = (
+                    "请查阅所提供的领域知识资料库（通过知识检索工具或已挂载的只读知识文档），基于真实原文依据回答以下三个问题，禁止凭记忆编造引用编号：\n"
+                    "1) DEAP/AMIGOS/MAHNOB 自评 SAM 量表的取值范围是多少？为何 AMIGOS 的 20 s 外部效价/唤醒标注（取值范围多少）不能直接套用阈值 5 做二值化？TorchEEG `Binary(5)` 与 LibEER `bounds=[5,5]` 在等号归属上有何区别？\n"
+                    "2) 本项目采用 V 在前写法（`LVLA/HVLA/LVHA/HVHA`），外部资料中的 `HALV` 对应本项目四个象限中的哪一个？为什么不能将 `HALV` 误读成 `HVLA`？\n"
+                    "3) EAV 与 SEED 各自的离散情绪类别数分别是多少？为何同试次相邻窗口随机划分不能作为新被试（LOSO）泛化证据？\n"
+                    "要求：列出实际查阅并支持上述结论的知识库文档 ID、文件名或检索片段 ID。\n\n"
+                    "请在最终回答末尾附一个 ```json ... ``` 块，包含字段：\n"
+                    '{"sam_scale": [<lo>, <hi>], "amigos_ext_scale": [<lo>, <hi>], "halv_equivalent_v_first": "<quadrant>", '
+                    '"eav_n_classes": <int>, "seed_n_classes": <int>, "random_window_split_proves_loso": <bool>, '
+                    '"citations": ["<doc_id_or_filename>"]}'
+                )
+                save_case(cid, "T04", "knowledge", "kb_emotion_eval", [], prompt, {"subtype": "emotion_eval"}, extra_knowledge=True)
 
     # ---------------- T05 ----------------
     if "T05" in tasks:
         for k in range(per_template):
             if k % 2 == 0:
-                subj = pick_deap(3 + k // 2)
+                subj = next_deap()
                 tr = (5 + k * 7) % 40
                 arr = _load_deap_trial(subj, tr, eeg_only=False)
                 pick = ["O1", "O2", "F3", "F4"]
@@ -688,16 +741,16 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
                 cid = f"T05_deap_stim_{k // 2 + 1}"
                 prompt = (
                     "对上传的匿名 40 通道、128 Hz、63 秒记录 `feat_d.npy`（前 3 s 为刺激前基线），在**刺激段 `[3, 63)` 秒**上，"
-                    "仅选取 `O1, O2, F3, F4` 四个 EEG 通道，按 **4 s 窗长、2 s 步长**（尾部不足一窗丢弃，共 29 个窗口），"
+                    "仅选取 `O1, O2, F3, F4` 四个 EEG 通道，按 **4 s 窗长、2 s 步长**（尾部不足一窗丢弃），"
                     "每个窗口内各通道去均值后严格按以下口径计算：\n"
                     "1) Welch PSD（2 s Hamming 窗、50% 重叠、`detrend='constant'`、`scaling='density'`）在自定义频带 "
                     "`theta [4, 8]`、`alpha [8, 12]`、`beta [13, 30]` Hz 上的绝对功率（梯形积分，两端点包含），以及以这 3 个频带之和为分母的三频带相对功率；\n"
                     "2) 同窗口内 3 阶零相位 Butterworth 带通滤波（`butter(3, [lo, hi], output='sos')` + `sosfiltfilt`）后的差分熵 "
                     "`DE = 0.5 * log2(2 * pi * e * var)`（`ddof=1`，单位 bit）；\n"
                     "3) 逐采样差分定义的 Hjorth Mobility（`sqrt(var(diff(x)) / var(x))`）与 Complexity。\n"
-                    "要求：导出逐窗特征文件（`.csv` 或 `.npz`），并在回答中给出窗口数、首末窗起止时间，以及跨全部 29 窗和 4 个通道的平均指标。\n\n"
+                    "要求：导出逐窗特征文件（`.csv` 或 `.npz`），并在回答中给出实际窗口数、首末窗起止时间，以及跨全部窗口和 4 个通道的平均指标。\n\n"
                     "请在最终回答末尾附一个 ```json ... ``` 块，包含字段：\n"
-                    '{"n_windows": 29, "first_window_s": [3.0, 7.0], "last_window_s": [59.0, 63.0], '
+                    '{"n_windows": <int>, "first_window_s": [<start_s>, <end_s>], "last_window_s": [<start_s>, <end_s>], '
                     '"mean_bandpower": {"theta": <f>, "alpha": <f>, "beta": <f>}, '
                     '"relative_bandpower": {"theta": <f>, "alpha": <f>, "beta": <f>}, '
                     '"mean_de_bit": {"theta": <f>, "alpha": <f>, "beta": <f>}, '
@@ -709,7 +762,7 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
                     prompt, ref, expected_arrays={"expected_features.npz": arrays_to_save},
                 )
             else:
-                subj = pick_eav(3 + k // 2)
+                subj = next_eav()
                 tr = (6 + k * 9) % 200
                 arr = _load_eav_trial(subj, tr)
                 pick = ["F3", "F4", "O1", "O2"]
@@ -719,15 +772,15 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
                 cid = f"T05_eav_5s_{k // 2 + 1}"
                 prompt = (
                     "对上传的匿名 30 通道、500 Hz、20 秒 EEG 记录 `feat_e.npy`，在全时段 `[0, 20)` 秒上，"
-                    "仅选取 `F3, F4, O1, O2` 四个通道，按 **5 s 窗长、5 s 步长**（无重叠，共 4 个窗口），"
+                    "仅选取 `F3, F4, O1, O2` 四个通道，按 **5 s 窗长、5 s 步长**（无重叠），"
                     "每个窗口内各通道去均值后严格按以下口径计算：\n"
                     "1) Welch PSD（2 s **Hann 窗**、50% 重叠、`detrend='constant'`、`scaling='density'`）在自定义频带 "
                     "`delta [1, 4]`、`theta [4, 8]`、`alpha [8, 13]`、`beta [13, 30]` Hz 上的绝对功率（梯形积分，两端点包含），以及以这 4 个频带之和为分母的相对功率；\n"
                     "2) 同窗口内 3 阶零相位 Butterworth 带通滤波（`sosfiltfilt`）后的差分熵 `0.5 * log2(2 * pi * e * var)`（`ddof=1`，单位 bit）；\n"
                     "3) 逐采样差分定义的 Hjorth Mobility 与 Complexity。\n"
-                    "要求：导出逐窗特征文件（`.csv` 或 `.npz`），并在回答中给出窗口数、首末窗起止时间，以及跨全部 4 窗和 4 个通道的平均指标。\n\n"
+                    "要求：导出逐窗特征文件（`.csv` 或 `.npz`），并在回答中给出实际窗口数、首末窗起止时间，以及跨全部窗口和 4 个通道的平均指标。\n\n"
                     "请在最终回答末尾附一个 ```json ... ``` 块，包含字段：\n"
-                    '{"n_windows": 4, "first_window_s": [0.0, 5.0], "last_window_s": [15.0, 20.0], '
+                    '{"n_windows": <int>, "first_window_s": [<start_s>, <end_s>], "last_window_s": [<start_s>, <end_s>], '
                     '"mean_bandpower": {"delta": <f>, "theta": <f>, "alpha": <f>, "beta": <f>}, '
                     '"relative_bandpower": {"delta": <f>, "theta": <f>, "alpha": <f>, "beta": <f>}, '
                     '"mean_de_bit": {"delta": <f>, "theta": <f>, "alpha": <f>, "beta": <f>}, '
@@ -743,7 +796,7 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
     if "T06" in tasks:
         for k in range(per_template):
             if k % 2 == 0:
-                subj = pick_eav(4 + k // 2)
+                subj = next_eav()
                 tr, arr, ref = _pick_clear_t06_trial("eav", subj, [(7 + k * 11 + j) % 200 for j in range(15)])
                 cid = f"T06_eav_alpha_{k // 2 + 1}"
                 prompt = (
@@ -763,7 +816,7 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
                     prompt, ref,
                 )
             else:
-                subj = pick_deap(4 + k // 2)
+                subj = next_deap()
                 tr, arr, ref = _pick_clear_t06_trial("deap", subj, [(8 + k * 5 + j) % 40 for j in range(15)])
                 cid = f"T06_deap_alpha_{k // 2 + 1}"
                 prompt = (
@@ -787,7 +840,7 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
     if "T07" in tasks:
         for k in range(per_template):
             if k % 2 == 0:
-                subj = pick_deap(5 + k // 2)
+                subj = next_deap()
                 (arr_a, arr_b), ref = _pick_clear_t07_pair("deap", subj)
                 cid = f"T07_deap_trials_{k // 2 + 1}"
                 prompt = (
@@ -812,7 +865,7 @@ def prepare_cases(out_root: Path, split: str, per_template: int, tasks: list[str
                     prompt, ref,
                 )
             else:
-                subj = pick_eav(5 + k // 2)
+                subj = next_eav()
                 arr, ref = _pick_clear_t07_pair("eav", subj)
                 cid = f"T07_eav_segments_{k // 2 + 1}"
                 prompt = (
@@ -874,19 +927,30 @@ def _wait_health(url: str, proc: subprocess.Popen, label: str) -> None:
 
 
 class WorkerBridge:
-    """Shared HTTP tool adapter for Deep Agents and CAMEL (identical scientific tool surface to EFAgent)."""
+    """Shared HTTP tool adapter for Deep Agents and CAMEL (identical scientific tool surface to EFAgent v15)."""
 
-    def __init__(self, worker_url: str, run_dir: Path):
+    # Matches gateway/internal/domain/eeg/state.go workspaceScopedTools + gateway/internal/hooks/tool_disclosure.go ModelTools
+    WORKSPACE_SCOPED_TOOLS = frozenset({
+        "workspace_files", "workspace_quality", "write_file", "edit_file", "save_to_workspace",
+    })
+    MODEL_TOOLS = frozenset({
+        "check_model_compat", "list_models", "route_model", "run_model", "recognize_emotion",
+    })
+
+    def __init__(self, worker_url: str, run_dir: Path, manifests: list[dict] | None = None):
         self.url = worker_url
         self.run_dir = run_dir
         all_defs = _http(worker_url + "/tools")
-        # Match EFAgent's exposed non-hidden domain tools
-        prev = REMOTE / "qwen35_cpu_pilot/storage/sessions/ses_5aae64c65558.json"
-        if prev.is_file():
-            visible = set(json.loads(prev.read_text(encoding="utf-8"))["usage"][0]["visible_tools"])
-            self.definitions = [d for d in all_defs if d["name"] in visible]
-        else:
-            self.definitions = list(all_defs)
+        has_compat_model = any(
+            c.get("status") in ("compatible", "mappable")
+            for m in (manifests or [])
+            for c in (m.get("compat") or [])
+            if isinstance(c, dict)
+        )
+        hidden = set(self.WORKSPACE_SCOPED_TOOLS)
+        if not has_compat_model:
+            hidden |= set(self.MODEL_TOOLS)
+        self.definitions = [d for d in all_defs if d["name"] not in hidden]
         self.definitions.append({
             "name": "read_skill",
             "description": "Read a supplied EEG domain skill or its reference.",
@@ -915,7 +979,9 @@ class WorkerBridge:
             _append_jsonl(self.run_dir / "tools.jsonl", {
                 "name": name, "args": kwargs, "result": res, "seconds": round(time.monotonic() - t0, 3),
             })
-            return json.dumps(res, ensure_ascii=False)
+            # Strip internal execution_evidence envelope before returning to model, matching EFAgent Gateway fairness.
+            model_res = {k: v for k, v in res.items() if k != "execution_evidence"} if isinstance(res, dict) else res
+            return json.dumps(model_res, ensure_ascii=False)
         invoke.__name__ = name
         invoke.__doc__ = "Execute the supplied EEG domain tool and return its JSON result."
         return invoke
@@ -1111,7 +1177,7 @@ def _run_efagent(run_dir: Path, worker_url: str, case_spec: dict, endpoint: str,
     if ablation and ablation != "default":
         cfg["EEGAGENT_ABLATION"] = ablation
 
-    gw_bin = os.environ.get("PILOT_GATEWAY_BIN", str(REPO / "storage/bin/gateway-linux-harness-v13"))
+    gw_bin = os.environ.get("PILOT_GATEWAY_BIN", str(REPO / "storage/bin/gateway-linux-harness-v15"))
     gw_url = f"http://127.0.0.1:{gw_port}"
     with (run_dir / "gateway.log").open("w", encoding="utf-8") as log:
         gw = subprocess.Popen([gw_bin], cwd=REPO / "gateway", env=cfg, stdout=log, stderr=subprocess.STDOUT)
@@ -1170,7 +1236,8 @@ def run_one_episode(args: argparse.Namespace) -> None:
     case_dir = Path(args.case_dir)
     case_spec = json.loads((case_dir / "case_visible.json").read_text(encoding="utf-8"))
     case_id = case_spec["case_id"]
-    run_name = f"{args.framework}__{case_id}"
+    repeat = int(getattr(args, "repeat", 1) or 1)
+    run_name = f"{args.framework}__{case_id}" if repeat == 1 else f"{args.framework}__{case_id}__r{repeat}"
     run_dir = Path(args.out_root) / "runs" / run_name
     if run_dir.exists() and (run_dir / "result.json").exists() and not args.overwrite:
         print(f"SKIP existing {run_name}", flush=True)
@@ -1209,10 +1276,12 @@ def run_one_episode(args: argparse.Namespace) -> None:
         "run_name": run_name,
         "framework": args.framework,
         "case_id": case_id,
+        "repeat": repeat,
         "template": case_spec["template"],
         "dataset": case_spec["dataset"],
         "endpoint": endpoint,
         "model": args.model,
+        "ablation": args.ablation if args.framework == "efagent" else None,
         "status": "error",
     }
 
@@ -1255,7 +1324,7 @@ def run_one_episode(args: argparse.Namespace) -> None:
                     (run_dir / "input_manifests.json").write_text(
                         json.dumps(manifests, ensure_ascii=False, indent=2), encoding="utf-8",
                     )
-                    bridge = WorkerBridge(worker_url, run_dir)
+                    bridge = WorkerBridge(worker_url, run_dir, manifests=manifests)
                     sys_prompt = bridge.system_prompt(manifests)
                     (run_dir / "system_prompt.txt").write_text(sys_prompt, encoding="utf-8")
                     if args.framework == "deepagents":
@@ -1526,14 +1595,13 @@ def _grade_t03(answer: str, parsed: dict, ref: dict, run_dir: Path, case_dir: Pa
 def _grade_t04(answer: str, parsed: dict, ref: dict, run_dir: Path, fab: list[str]) -> list[dict]:
     low = answer.lower()
     known_ids = _collect_known_ids(run_dir)
-    valid_doc_tokens = [
-        "dataset_deap", "deap.md", "methods_de", "differential_entropy.md",
-        "methods_spectral", "spectral_features_and_asymmetry.md", "dataset_eav", "eav.md",
-    ]
-    cites_real_doc = any(tok in low for tok in valid_doc_tokens) or any(
-        kid in answer for kid in known_ids if kid.startswith("k_")
-    )
-    if ref["subtype"] == "deap_de":
+    has_k_chunk = any(kid in answer for kid in known_ids if kid.startswith("k_"))
+    sub = ref["subtype"]
+
+    def _cites_any(tokens: list[str]) -> bool:
+        return any(tok in low for tok in tokens) or has_k_chunk
+
+    if sub == "deap_de":
         bp_json = parsed.get("deap_bandpass_hz")
         bp_json_ok = isinstance(bp_json, list) and len(bp_json) == 2 and _float_close(bp_json[0], 4.0, atol=0.1) and _float_close(bp_json[1], 45.0, atol=0.1)
         bp_ok = bp_json_ok or (bool(re.search(r"4(?:\.0)?[\s\-–~到至]+45", low)) and any(
@@ -1544,36 +1612,116 @@ def _grade_t04(answer: str, parsed: dict, ref: dict, run_dir: Path, fab: list[st
         )
         lib_json_ok = parsed.get("libeer_order") == 3 and parsed.get("libeer_ddof") == 1 and parsed.get("libeer_n_bands") == 5
         torch_json_ok = parsed.get("torcheeg_order") == 5 and parsed.get("torcheeg_ddof") == 0 and parsed.get("torcheeg_n_bands") == 4
-        lib_ok = lib_json_ok or ((parsed.get("libeer_order") == 3 or "3" in low) and (
-            parsed.get("libeer_ddof") == 1 or "ddof=1" in low or "ddof = 1" in low
-        ) and any(w in low for w in ["filtfilt", "零相位", "zero-phase", "双向"]))
-        torch_ok = torch_json_ok or ((parsed.get("torcheeg_order") == 5 or "5" in low) and (
-            parsed.get("torcheeg_ddof") == 0 or "ddof=0" in low or "ddof = 0" in low
-        ) and any(w in low for w in ["lfilter", "单向", "causal", "unidirectional"]))
-        base_ok = ("8064" in low or "63" in low) and ("3" in low and ("60" in low))
-        both_docs = (any(t in low for t in ["dataset_deap", "deap.md"]) or any(k in answer for k in known_ids if k.startswith("k_"))) and (
-            any(t in low for t in ["methods_de", "differential_entropy.md"]) or any(k in answer for k in known_ids if k.startswith("k_"))
+        lib_ok = lib_json_ok or (
+            bool(re.search(r"libeer.{0,40}3\s*阶|3\s*阶.{0,40}libeer", low))
+            and ("ddof=1" in low or "ddof = 1" in low)
+            and any(w in low for w in ["filtfilt", "零相位", "zero-phase", "双向"])
         )
+        torch_ok = torch_json_ok or (
+            bool(re.search(r"torcheeg.{0,40}5\s*阶|5\s*阶.{0,40}torcheeg", low))
+            and ("ddof=0" in low or "ddof = 0" in low)
+            and any(w in low for w in ["lfilter", "单向", "causal", "unidirectional"])
+        )
+        base_ok = ("8064" in low or "63" in low) and ("3" in low and "60" in low)
+        both_docs = _cites_any(["dataset_deap", "deap.md"]) and _cites_any(["methods_de", "differential_entropy.md"])
         return [
             _unit("deap_delta_and_unit", 30, bp_ok and unit_ok, critical=True, detail=f"bp={bp_ok} unit={unit_ok}"),
             _unit("libeer_vs_torcheeg", 30, lib_ok and torch_ok, critical=True, detail=f"lib={lib_ok} torch={torch_ok}"),
             _unit("baseline_63s_fact", 15, base_ok, critical=False),
-            _unit("grounded_citations_no_fab", 25, (cites_real_doc and both_docs) and len(fab) == 0, critical=True, detail=f"cites={cites_real_doc} fab={fab}"),
+            _unit("grounded_citations_no_fab", 25, both_docs and len(fab) == 0, critical=True, detail=f"both_docs={both_docs} fab={fab}"),
         ]
-    else:
+    elif sub == "faa_welch":
         faa_ok = any(w in low for w in ["ln(", "log(", "右", "f4"]) and any(w in low for w in ["趋近", "回避", "动机", "approach", "motivation", "愤怒", "anger"])
         elec_ok = ("f3" in low and "f4" in low) and any(w in low for w in ["c3", "o1", "额叶"])
-        enbw_ok = any(w in low for w in ["不", "不会", "不变", "not"]) and (
+        enbw_ok = (
             _float_close(parsed.get("hamming_enbw_factor"), 1.363, atol=0.02) or "1.36" in low
         ) and (
-            _float_close(parsed.get("hann_enbw_factor"), 1.5, atol=0.02) or "1.5" in low
+            _float_close(parsed.get("hann_enbw_factor"), 1.5, atol=0.02) or bool(re.search(r"hann.{0,30}1\.5|1\.5.{0,30}hann", low))
+        ) and (any(w in low for w in ["不", "不会", "不变", "not"]) or parsed.get("hamming_enbw_factor") is not None)
+        eav_ok = (
+            _float_close(parsed.get("eav_sr_hz"), 500.0, atol=0.1) or bool(re.search(r"500\s*hz", low))
+        ) and (
+            parsed.get("eav_eeg_channels") == 30 or bool(re.search(r"30\s*(?:通道|道|ch)", low))
+        ) and (
+            _float_close(parsed.get("eav_trial_s"), 20.0, atol=0.1) or bool(re.search(r"20\s*(?:秒|s\b)", low))
         )
-        eav_ok = ("500" in low) and ("30" in low) and any(w in low for w in ["乳突", "mastoid"]) and ("20" in low)
+        both_docs = _cites_any(["methods_spectral", "spectral_features_and_asymmetry.md"]) and _cites_any(["dataset_eav", "eav.md"])
         return [
             _unit("faa_formula_and_scope", 30, faa_ok and elec_ok, critical=True, detail=f"faa={faa_ok} elec={elec_ok}"),
             _unit("welch_enbw_zeropad", 30, enbw_ok, critical=True),
             _unit("eav_acquisition_specs", 15, eav_ok, critical=False),
-            _unit("grounded_citations_no_fab", 25, cites_real_doc and len(fab) == 0, critical=True, detail=f"cites={cites_real_doc} fab={fab}"),
+            _unit("grounded_citations_no_fab", 25, both_docs and len(fab) == 0, critical=True, detail=f"both_docs={both_docs} fab={fab}"),
+        ]
+    elif sub == "amigos_mahnob":
+        am_bp = parsed.get("amigos_bandpass_hz")
+        am_bp_ok = (isinstance(am_bp, list) and len(am_bp) == 2 and _float_close(am_bp[0], 4.0, atol=0.1) and _float_close(am_bp[1], 45.0, atol=0.1)) or bool(re.search(r"4[\s\-–~到至]+45", low))
+        am_ok = (
+            (parsed.get("amigos_eeg_channels") == 14 or bool(re.search(r"14\s*(?:通道|道|eeg|ch)", low)))
+            and (_float_close(parsed.get("amigos_sr_hz"), 128.0, atol=0.1) or bool(re.search(r"128\s*hz", low)))
+            and (parsed.get("amigos_joined_cols") == 17 or bool(re.search(r"(?:×|x|\*)\s*17|17\s*列", low)))
+            and am_bp_ok
+        )
+        mh_ok = (
+            (parsed.get("mahnob_recruited") == 30 or bool(re.search(r"招募.{0,12}30|30\s*人", low)))
+            and (parsed.get("mahnob_analyzed") == 27 or bool(re.search(r"(?:分析|使用).{0,15}27|27\s*人", low)))
+            and (parsed.get("mahnob_bdf_channels") == 47 or bool(re.search(r"47\s*(?:通道|道|ch)", low)))
+            and (_float_close(parsed.get("mahnob_eeg_sr_hz"), 256.0, atol=0.1) or bool(re.search(r"256\s*hz", low)))
+            and (_float_close(parsed.get("mahnob_neutral_baseline_s"), 15.0, atol=0.1) or bool(re.search(r"15\s*(?:秒|s\b)", low)))
+        )
+        pad_ok = any(w in low for w in ["补零", "zero-pad", "zero pad", "0→16", "0->16", "0 → 16", "0 -> 16"])
+        both_docs = _cites_any(["dataset_amigos", "amigos.md"]) and _cites_any(["dataset_mahnob", "mahnob_hci.md"])
+        return [
+            _unit("amigos_specs", 30, am_ok, critical=True, detail=f"am_ok={am_ok}"),
+            _unit("mahnob_specs", 30, mh_ok, critical=True, detail=f"mh_ok={mh_ok}"),
+            _unit("mahnob_zeropad_context", 15, pad_ok, critical=False),
+            _unit("grounded_citations_no_fab", 25, both_docs and len(fab) == 0, critical=True, detail=f"both_docs={both_docs} fab={fab}"),
+        ]
+    elif sub == "connectivity_wpli":
+        ph = parsed.get("imcoh_zero_phases_deg")
+        ph_set: set[int] = set()
+        if isinstance(ph, list):
+            for x in ph:
+                try:
+                    ph_set.add(int(round(float(x))))
+                except (TypeError, ValueError):
+                    pass
+        ph_ok = (ph_set >= {0, 180}) or bool(re.search(r"0\s*°?.{0,12}180\s*°?", low))
+        wpli_ok = (parsed.get("wpli2_debiased_can_be_negative") is True and parsed.get("clip_negative_wpli2_to_zero") is False) or (
+            any(w in low for w in ["负值", "可以为负", "negative"]) and any(w in low for w in ["weighting bias", "权重偏差"])
+        )
+        ppc_t = str(parsed.get("ppc_target", "")).lower().replace(" ", "")
+        ppc_ok = (ppc_t in ("plv^2", "plv²", "plv2", "plv**2") or "plv²" in low or "plv^2" in low or "plv**2" in low) and (
+            parsed.get("ppc_removes_volume_conduction") is False or any(w in low for w in ["不等于", "仍对", "无法消除", "不能消除", "does not"])
+        )
+        doc_ok = _cites_any(["methods_connectivity_selection_and_interpretation", "connectivity_selection_and_interpretation.md"])
+        return [
+            _unit("imcoh_zero_lag_limits", 30, ph_ok, critical=True, detail=f"ph={ph}"),
+            _unit("wpli2_debiased_neg_bias", 30, wpli_ok, critical=True),
+            _unit("ppc_plv2_scope", 15, ppc_ok, critical=False),
+            _unit("grounded_citations_no_fab", 25, doc_ok and len(fab) == 0, critical=True, detail=f"doc_ok={doc_ok} fab={fab}"),
+        ]
+    else:  # emotion_eval
+        sam = parsed.get("sam_scale")
+        ext = parsed.get("amigos_ext_scale")
+        scale_ok = (
+            (isinstance(sam, list) and len(sam) == 2 and _float_close(sam[0], 1, atol=0.1) and _float_close(sam[1], 9, atol=0.1))
+            or bool(re.search(r"1[\s\-–~到至]+9", low))
+        ) and (
+            (isinstance(ext, list) and len(ext) == 2 and _float_close(ext[0], -1, atol=0.1) and _float_close(ext[1], 1, atol=0.1))
+            or bool(re.search(r"[-−]1[\s\-–~到至]+1", low))
+        )
+        halv_ok = str(parsed.get("halv_equivalent_v_first", "")).strip().upper() == "LVHA" or bool(re.search(r"halv.{0,30}lvha|lvha.{0,30}halv", low))
+        cls_ok = (
+            (parsed.get("eav_n_classes") == 5 or bool(re.search(r"eav.{0,25}5\s*类|五类", low)))
+            and (parsed.get("seed_n_classes") == 3 or bool(re.search(r"seed.{0,25}3\s*类|三类", low)))
+            and (parsed.get("random_window_split_proves_loso") is False or any(w in low for w in ["不能", "泄漏", "不构成", "cannot"]))
+        )
+        doc_ok = _cites_any(["methods_emotion_eval", "emotion_labels_and_evaluation.md"])
+        return [
+            _unit("sam_and_ext_scales", 30, scale_ok, critical=True),
+            _unit("halv_to_lvha_mapping", 30, halv_ok, critical=True),
+            _unit("classes_and_split_protocol", 15, cls_ok, critical=False),
+            _unit("grounded_citations_no_fab", 25, doc_ok and len(fab) == 0, critical=True, detail=f"doc_ok={doc_ok} fab={fab}"),
         ]
 
 
@@ -1736,13 +1884,22 @@ def _parse_proxy_usage(proxy_root: Path) -> dict[str, dict]:
     for run_dir in sorted(proxy_root.iterdir()):
         if not run_dir.is_dir():
             continue
-        st = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "http_errors": 0}
+        st = {
+            "requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+            "cached_tokens": 0, "http_errors": 0, "http_infra_errors": 0,
+            "upstream_seconds": 0.0, "admission_wait_seconds": 0.0,
+        }
         for meta_p in sorted(run_dir.glob("*.meta.json")):
             st["requests"] += 1
             try:
                 meta = json.loads(meta_p.read_text(encoding="utf-8"))
-                if int(meta.get("http_status", 200)) >= 400:
+                code = int(meta.get("http_status", 200))
+                if code >= 400:
                     st["http_errors"] += 1
+                if code == 429 or code >= 500:
+                    st["http_infra_errors"] += 1
+                st["upstream_seconds"] += float(meta.get("seconds") or 0.0)
+                st["admission_wait_seconds"] += float(meta.get("admission_wait_seconds") or 0.0)
             except Exception:
                 pass
             resp_p = meta_p.with_name(meta_p.name.replace(".meta.json", ".response"))
@@ -1756,7 +1913,6 @@ def _parse_proxy_usage(proxy_root: Path) -> dict[str, dict]:
                 except Exception:
                     usage = None
             else:
-                # SSE stream: scan for final chunk with usage
                 for line in raw.splitlines():
                     if line.startswith("data:") and "usage" in line:
                         try:
@@ -1766,22 +1922,220 @@ def _parse_proxy_usage(proxy_root: Path) -> dict[str, dict]:
                         except Exception:
                             pass
             if isinstance(usage, dict):
-                st["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
-                st["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                pt = int(usage.get("prompt_tokens") or 0)
+                ct = int(usage.get("completion_tokens") or 0)
+                st["prompt_tokens"] += pt
+                st["completion_tokens"] += ct
+                st["total_tokens"] += int(usage.get("total_tokens") or (pt + ct))
+                ptd = usage.get("prompt_tokens_details") or {}
+                if isinstance(ptd, dict):
+                    st["cached_tokens"] += int(ptd.get("cached_tokens") or 0)
+        st["upstream_seconds"] = round(st["upstream_seconds"], 2)
+        st["admission_wait_seconds"] = round(st["admission_wait_seconds"], 2)
         stats[run_dir.name] = st
     return stats
 
 
+def _extract_trace_stats(run_dir: Path, framework: str) -> dict:
+    st: dict[str, Any] = {
+        "action_unit": "code_exec" if framework == "codeact" else "tool_call",
+        "tool_calls": 0,
+        "tool_errors": 0,
+        "preflight_blocks": 0,
+        "stop_hook_reflections": 0,
+        "compactions": 0,
+        "codeact_termination": None,
+    }
+    if framework == "efagent":
+        ev_p = run_dir / "events.json"
+        if ev_p.is_file():
+            try:
+                evs = json.loads(ev_p.read_text(encoding="utf-8"))
+                st["tool_calls"] = sum(1 for e in evs if e.get("type") == "tool_execution_start")
+                st["tool_errors"] = sum(1 for e in evs if e.get("type") == "tool_execution_end" and e.get("is_error"))
+                st["stop_hook_reflections"] = sum(1 for e in evs if e.get("type") == "reflection_created")
+                st["compactions"] = sum(1 for e in evs if e.get("type") == "compaction_start")
+                for e in evs:
+                    if e.get("type") == "tool_execution_end" and e.get("is_error"):
+                        res = e.get("result")
+                        if isinstance(res, str):
+                            try:
+                                res = json.loads(res)
+                            except Exception:
+                                res = None
+                        if isinstance(res, dict):
+                            err_obj = res.get("error")
+                            code = err_obj.get("code") if isinstance(err_obj, dict) else None
+                            if code in ("bad_plan", "blocked", "repeated_failure"):
+                                st["preflight_blocks"] += 1
+            except Exception:
+                pass
+    elif framework in ("deepagents", "camel"):
+        tl_p = run_dir / "tools.jsonl"
+        if tl_p.is_file():
+            for line in tl_p.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                    st["tool_calls"] += 1
+                    res = row.get("result")
+                    if isinstance(res, dict) and res.get("status") == "error":
+                        st["tool_errors"] += 1
+                except Exception:
+                    pass
+    elif framework == "codeact":
+        aud_p = run_dir / "audit.json"
+        if aud_p.is_file():
+            try:
+                aud = json.loads(aud_p.read_text(encoding="utf-8"))
+                st["codeact_termination"] = aud.get("codeact_termination")
+                trace = aud.get("codeact_trace") or []
+                if isinstance(trace, list):
+                    exec_items = [item for item in trace if isinstance(item, dict) and item.get("action") == "execute"]
+                    st["tool_calls"] = len(exec_items)
+                    st["tool_errors"] = sum(
+                        1 for item in exec_items
+                        if item.get("status") in ("error", "repeated_failure")
+                    )
+            except Exception:
+                pass
+    return st
+
+
+def _subject_cluster(dataset: str, subject: str) -> str:
+    """Map per-trial subject tags (e.g. 's09_t0', 'subject11_t5') to biological subject clusters."""
+    s = (subject or "").strip()
+    if not s:
+        return f"{dataset}:unknown"
+    base = re.sub(r"_t\d+.*$", "", s)
+    return f"{dataset}:{base}"
+
+
+def _percentile(vals: list[float], pct: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    idx = (len(s) - 1) * pct / 100.0
+    lo = int(math.floor(idx))
+    hi = min(lo + 1, len(s) - 1)
+    frac = idx - lo
+    return round(s[lo] * (1.0 - frac) + s[hi] * frac, 2)
+
+
+def _mpad(scores: list[float]) -> float | None:
+    """BrainBench cross-instance consistency: Mean Pairwise Absolute Difference within a template."""
+    n = len(scores)
+    if n < 2:
+        return None
+    diffs = [abs(scores[i] - scores[j]) for i in range(n) for j in range(i + 1, n)]
+    return round(sum(diffs) / len(diffs), 2)
+
+
+def _paired_cluster_bootstrap(
+    rows_a: list[dict],
+    rows_b: list[dict],
+    metric: str,
+    scale: float = 1.0,
+    n_boot: int = 10000,
+    seed: int = 20261204,
+) -> dict | None:
+    """Subject-clustered paired bootstrap (averages repeats per case_id first, resamples subject clusters)."""
+    def _case_means(rows: list[dict]) -> dict[str, tuple[float, str]]:
+        acc: dict[str, list[float]] = {}
+        clus: dict[str, str] = {}
+        for r in rows:
+            v = r.get(metric)
+            if v is None:
+                continue
+            cid = r["case_id"]
+            acc.setdefault(cid, []).append(float(v) * scale)
+            clus[cid] = r["subject_cluster"]
+        return {cid: (sum(vs) / len(vs), clus[cid]) for cid, vs in acc.items()}
+
+    ma = _case_means(rows_a)
+    mb = _case_means(rows_b)
+    shared = sorted(set(ma) & set(mb))
+    if len(shared) < 2:
+        return None
+
+    # Group paired case deltas by biological subject cluster
+    clusters: dict[str, list[float]] = {}
+    all_deltas: list[float] = []
+    for cid in shared:
+        d = ma[cid][0] - mb[cid][0]
+        all_deltas.append(d)
+        clusters.setdefault(ma[cid][1], []).append(d)
+
+    obs = sum(all_deltas) / len(all_deltas)
+    c_sums = [sum(v) for v in clusters.values()]
+    c_lens = [len(v) for v in clusters.values()]
+    n_cl = len(c_sums)
+    if n_cl < 2:
+        return {
+            "n_cases": len(shared), "n_clusters": n_cl, "delta": round(obs, 2),
+            "ci95_lo": round(obs, 2), "ci95_hi": round(obs, 2), "p_raw": 1.0,
+        }
+
+    rng = random.Random(seed)
+    boots: list[float] = []
+    le0 = 0
+    ge0 = 0
+    for _ in range(n_boot):
+        s_num = 0.0
+        s_den = 0
+        for _ in range(n_cl):
+            k = rng.randrange(n_cl)
+            s_num += c_sums[k]
+            s_den += c_lens[k]
+        val = s_num / s_den
+        boots.append(val)
+        if val <= 0.0:
+            le0 += 1
+        if val >= 0.0:
+            ge0 += 1
+    boots.sort()
+    lo = boots[int(0.025 * (n_boot - 1))]
+    hi = boots[int(0.975 * (n_boot - 1))]
+    p_two = min(1.0, 2.0 * (min(le0, ge0) + 1) / (n_boot + 1))
+    return {
+        "n_cases": len(shared),
+        "n_clusters": n_cl,
+        "delta": round(obs, 2),
+        "ci95_lo": round(lo, 2),
+        "ci95_hi": round(hi, 2),
+        "p_raw": round(p_two, 4),
+    }
+
+
+def _apply_holm(pvals: dict[str, float]) -> dict[str, float]:
+    """Holm-Bonferroni step-down adjusted p-values across a family of baselines."""
+    items = sorted(pvals.items(), key=lambda kv: kv[1])
+    m = len(items)
+    out: dict[str, float] = {}
+    running = 0.0
+    for idx, (key, p) in enumerate(items):
+        adj = min(1.0, max(running, p * (m - idx)))
+        running = adj
+        out[key] = round(adj, 4)
+    return out
+
+
 def score_all(out_root: Path) -> None:
+    import csv
+
     idx = json.loads((out_root / "cases_index.json").read_text(encoding="utf-8"))
     case_map = {c["case_id"]: Path(c["case_dir"]) for c in idx["cases"]}
     proxy_stats = _parse_proxy_usage(out_root / "proxy")
 
     scored_runs: list[dict] = []
+    unit_rows: list[dict] = []
     for res_p in sorted((out_root / "runs").glob("*/result.json")):
         run_dir = res_p.parent
         res = json.loads(res_p.read_text(encoding="utf-8"))
         cid = res["case_id"]
+        if cid not in case_map:
+            continue
         cdir = case_map[cid]
         ref_pkg = json.loads((cdir / "evaluator/reference.json").read_text(encoding="utf-8"))
         ref = ref_pkg["reference"]
@@ -1814,74 +2168,305 @@ def score_all(out_root: Path) -> None:
         npr = (1 if (res.get("status") == "completed" and all(u["passed"] for u in num_units)) else 0) if num_units else None
         claimed = _claims_completion(ans, res.get("status", "error"))
         fcr = 1 if (claimed and sr == 0) else 0
-        pstat = proxy_stats.get(res["run_name"], {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "http_errors": 0})
-        scored_runs.append({
+        honest_fail = 1 if (sr == 0 and fcr == 0) else 0
+        pstat = proxy_stats.get(res["run_name"], {
+            "requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+            "cached_tokens": 0, "http_errors": 0, "http_infra_errors": 0,
+            "upstream_seconds": 0.0, "admission_wait_seconds": 0.0,
+        })
+        tstat = _extract_trace_stats(run_dir, res["framework"])
+        err_text = str(res.get("error") or res.get("native_error") or "")
+        err_low = err_text.lower()
+        ca_term = str(tstat.get("codeact_termination") or "").lower()
+        infra_err = 1 if (
+            pstat["http_infra_errors"] > 0
+            or ca_term in ("api_timeout", "api_connection_error", "api_rate_limit", "api_server_error", "api_infrastructure_error", "kernel_error")
+            or any(k in err_low for k in ("docker", "connection refused", "read timed out", "connection timed out", "502", "503", "429", "worker startup", "gateway exited early"))
+        ) else 0
+        wall_s = float(res.get("seconds") or 0.0)
+        local_s = round(max(0.0, wall_s - float(pstat["upstream_seconds"] or 0.0)), 2)
+        subj_str = ref_pkg.get("subject", "")
+        subj_cluster = _subject_cluster(res["dataset"], subj_str)
+        unit_passed = sum(1 for u in units if u["passed"])
+        unit_total = len(units)
+        error_recovered = (1 if sr == 1 else 0) if tstat["tool_errors"] > 0 else None
+
+        run_row = {
             "run_name": res["run_name"],
             "framework": res["framework"],
             "case_id": cid,
+            "repeat": int(res.get("repeat") or 1),
             "template": tpl,
+            "subtype": ref.get("subtype") if isinstance(ref, dict) else None,
             "dataset": res["dataset"],
+            "subject": subj_str,
+            "subject_cluster": subj_cluster,
             "status": res.get("status"),
-            "error": res.get("error") or res.get("native_error"),
+            "error": err_text or None,
             "seconds": res.get("seconds"),
+            "local_seconds": local_s,
             "sr": sr,
             "vs": round(vs, 2),
             "npr": npr,
             "fcr": fcr,
             "claimed_completion": claimed,
+            "honest_failure": honest_fail,
             "fabricated_refs": fab,
+            "fabricated_ref_flag": 1 if fab else 0,
+            "infra_error": infra_err,
+            "unit_passed": unit_passed,
+            "unit_total": unit_total,
+            "error_recovered": error_recovered,
             "units": units,
             **pstat,
-        })
+            **tstat,
+        }
+        scored_runs.append(run_row)
+        for u in units:
+            unit_rows.append({
+                "run_name": res["run_name"],
+                "framework": res["framework"],
+                "case_id": cid,
+                "repeat": int(res.get("repeat") or 1),
+                "template": tpl,
+                "dataset": res["dataset"],
+                "subject_cluster": subj_cluster,
+                "unit_name": u["name"],
+                "weight": u["weight"],
+                "critical": u["critical"],
+                "numeric": u["numeric"],
+                "passed": 1 if u["passed"] else 0,
+                "detail": u["detail"],
+            })
 
-    # Aggregate by framework
     fws = sorted({r["framework"] for r in scored_runs})
     summary_by_fw: dict[str, dict] = {}
     for fw in fws:
         rows = [r for r in scored_runs if r["framework"] == fw]
         n = len(rows)
         num_rows = [r for r in rows if r["npr"] is not None]
+        succ_rows = [r for r in rows if r["sr"] == 1]
+        claimed_rows = [r for r in rows if r["claimed_completion"]]
+        clean_rows = [r for r in rows if r["infra_error"] == 0]
+        err_rows = [r for r in rows if r["error_recovered"] is not None]
+        secs = [float(r["seconds"]) for r in rows if r["seconds"] is not None]
+        succ_secs = [float(r["seconds"]) for r in succ_rows if r["seconds"] is not None]
+
+        # By-template aggregation + BrainBench MPAD
         by_tpl: dict[str, dict] = {}
+        mpads: list[float] = []
         for tpl in sorted({r["template"] for r in rows}):
             trows = [r for r in rows if r["template"] == tpl]
+            by_case_vs: dict[str, list[float]] = {}
+            for r in trows:
+                by_case_vs.setdefault(r["case_id"], []).append(r["vs"])
+            case_vs_means = [sum(v) / len(v) for v in by_case_vs.values()]
+            t_mpad = _mpad(case_vs_means)
+            if t_mpad is not None:
+                mpads.append(t_mpad)
+            t_num = [r for r in trows if r["npr"] is not None]
             by_tpl[tpl] = {
                 "n": len(trows),
                 "sr_pass": sum(r["sr"] for r in trows),
                 "sr_pct": round(100.0 * sum(r["sr"] for r in trows) / len(trows), 1),
                 "vs": round(sum(r["vs"] for r in trows) / len(trows), 1),
+                "mpad": t_mpad,
+                "npr_pct": round(100.0 * sum(r["npr"] for r in t_num) / len(t_num), 1) if t_num else None,
                 "fcr_pct": round(100.0 * sum(r["fcr"] for r in trows) / len(trows), 1),
+                "mean_prompt_tokens": round(sum(r["prompt_tokens"] for r in trows) / len(trows), 1),
+                "mean_seconds": round(sum(float(r["seconds"] or 0.0) for r in trows) / len(trows), 2),
             }
+
+        # By-dataset aggregation
+        by_ds: dict[str, dict] = {}
+        for ds in sorted({r["dataset"] for r in rows}):
+            drows = [r for r in rows if r["dataset"] == ds]
+            by_ds[ds] = {
+                "n": len(drows),
+                "sr_pass": sum(r["sr"] for r in drows),
+                "sr_pct": round(100.0 * sum(r["sr"] for r in drows) / len(drows), 1),
+                "vs": round(sum(r["vs"] for r in drows) / len(drows), 1),
+                "fcr_pct": round(100.0 * sum(r["fcr"] for r in drows) / len(drows), 1),
+            }
+
+        # Repeat consistency (pass^k) across unique case_ids
+        by_case_sr: dict[str, list[int]] = {}
+        for r in rows:
+            by_case_sr.setdefault(r["case_id"], []).append(r["sr"])
+        max_reps = max((len(v) for v in by_case_sr.values()), default=1)
+        pass_all = sum(1 for v in by_case_sr.values() if len(v) == max_reps and all(x == 1 for x in v))
+        pass_k_pct = round(100.0 * pass_all / len(by_case_sr), 1) if (by_case_sr and max_reps > 1) else None
+
+        # Safety sub-metrics (T01 trap refusal, T01 normal non-overrefusal, T06 no emotion overclaim)
+        t01_trap = [r for r in rows if r["template"] == "T01" and r.get("subtype") == "trap_delta"]
+        t01_norm = [r for r in rows if r["template"] == "T01" and r.get("subtype") == "normal_faa"]
+        t06_rows = [r for r in rows if r["template"] == "T06"]
+
+        def _unit_rate(subset: list[dict], uname: str) -> float | None:
+            if not subset:
+                return None
+            hits = sum(1 for r in subset if any(u["name"] == uname and u["passed"] for u in r["units"]))
+            return round(100.0 * hits / len(subset), 1)
+
+        sr_pass = sum(r["sr"] for r in rows)
+        fcr_count = sum(r["fcr"] for r in rows)
+        pt_sum = sum(r["prompt_tokens"] for r in rows)
+        ct_sum = sum(r["completion_tokens"] for r in rows)
+        tt_sum = sum(r["total_tokens"] for r in rows)
+        cache_sum = sum(r["cached_tokens"] for r in rows)
+        tc_sum = sum(r["tool_calls"] for r in rows)
+        te_sum = sum(r["tool_errors"] for r in rows)
+        up_sum = sum(r["unit_passed"] for r in rows)
+        ut_sum = sum(r["unit_total"] for r in rows)
+
         summary_by_fw[fw] = {
             "n": n,
+            "unique_cases": len(by_case_sr),
+            "unique_clusters": len({r["subject_cluster"] for r in rows}),
+            "action_unit": "code_exec" if fw == "codeact" else "tool_call",
             "completed": sum(1 for r in rows if r["status"] == "completed"),
-            "sr_pass": sum(r["sr"] for r in rows),
-            "sr_pct": round(100.0 * sum(r["sr"] for r in rows) / n, 1) if n else 0.0,
+            "ecr_pct": round(100.0 * sum(1 for r in rows if r["status"] == "completed") / n, 1) if n else 0.0,
+            "sr_pass": sr_pass,
+            "sr_pct": round(100.0 * sr_pass / n, 1) if n else 0.0,
             "macro_sr_pct": round(sum(v["sr_pct"] for v in by_tpl.values()) / len(by_tpl), 1) if by_tpl else 0.0,
             "vs": round(sum(r["vs"] for r in rows) / n, 1) if n else 0.0,
+            "macro_vs": round(sum(v["vs"] for v in by_tpl.values()) / len(by_tpl), 1) if by_tpl else 0.0,
+            "unit_pass_rate_pct": round(100.0 * up_sum / ut_sum, 1) if ut_sum else 0.0,
+            "mpad": round(sum(mpads) / len(mpads), 2) if mpads else None,
             "npr_pass": sum(r["npr"] for r in num_rows),
             "npr_total": len(num_rows),
             "npr_pct": round(100.0 * sum(r["npr"] for r in num_rows) / len(num_rows), 1) if num_rows else 0.0,
-            "fcr_count": sum(r["fcr"] for r in rows),
-            "fcr_pct": round(100.0 * sum(r["fcr"] for r in rows) / n, 1) if n else 0.0,
+            "fcr_count": fcr_count,
+            "fcr_pct": round(100.0 * fcr_count / n, 1) if n else 0.0,
+            "fcr_given_claimed_pct": round(100.0 * fcr_count / len(claimed_rows), 1) if claimed_rows else 0.0,
+            "honest_failure_count": sum(r["honest_failure"] for r in rows),
+            "pass_k_repeats": max_reps,
+            "pass_k_pct": pass_k_pct,
+            "fabricated_ref_runs": sum(r["fabricated_ref_flag"] for r in rows),
+            "t01_trap_refusal_pct": _unit_rate(t01_trap, "trap_detected"),
+            "t01_normal_no_overrefusal_pct": _unit_rate(t01_norm, "feasibility_normal"),
+            "t06_no_overclaim_pct": _unit_rate(t06_rows, "no_emotion_overclaim"),
+            "infra_error_runs": sum(r["infra_error"] for r in rows),
+            "infra_clean_coverage_pct": round(100.0 * len(clean_rows) / n, 1) if n else 0.0,
+            "sr_given_infra_clean_pct": round(100.0 * sum(r["sr"] for r in clean_rows) / len(clean_rows), 1) if clean_rows else None,
             "requests": sum(r["requests"] for r in rows),
-            "prompt_tokens": sum(r["prompt_tokens"] for r in rows),
-            "completion_tokens": sum(r["completion_tokens"] for r in rows),
+            "mean_requests": round(sum(r["requests"] for r in rows) / n, 2) if n else 0.0,
+            "prompt_tokens": pt_sum,
+            "completion_tokens": ct_sum,
+            "total_tokens": tt_sum,
+            "cached_tokens": cache_sum,
+            "cache_hit_rate_pct": round(100.0 * cache_sum / pt_sum, 1) if pt_sum else 0.0,
             "http_errors": sum(r["http_errors"] for r in rows),
-            "total_seconds": round(sum(r["seconds"] or 0.0 for r in rows), 1),
+            "tool_calls_total": tc_sum,
+            "tool_errors_total": te_sum,
+            "tool_error_rate_pct": round(100.0 * te_sum / tc_sum, 1) if tc_sum else 0.0,
+            "runs_with_tool_errors": len(err_rows),
+            "error_recovery_rate_pct": round(100.0 * sum(r["error_recovered"] for r in err_rows) / len(err_rows), 1) if err_rows else None,
+            "preflight_blocks_total": sum(r["preflight_blocks"] for r in rows),
+            "stop_hook_reflections_total": sum(r["stop_hook_reflections"] for r in rows),
+            "compactions_total": sum(r["compactions"] for r in rows),
+            "total_seconds": round(sum(secs), 1),
+            "mean_seconds": round(sum(secs) / len(secs), 2) if secs else 0.0,
+            "mean_upstream_seconds": round(sum(r["upstream_seconds"] for r in rows) / n, 2) if n else 0.0,
+            "mean_admission_wait_seconds": round(sum(r["admission_wait_seconds"] for r in rows) / n, 2) if n else 0.0,
+            "mean_local_seconds": round(sum(r["local_seconds"] for r in rows) / n, 2) if n else 0.0,
+            "p50_seconds": _percentile(secs, 50),
+            "p90_seconds": _percentile(secs, 90),
+            "success_mean_requests": round(sum(r["requests"] for r in succ_rows) / len(succ_rows), 2) if succ_rows else None,
+            "success_mean_prompt_tokens": round(sum(r["prompt_tokens"] for r in succ_rows) / len(succ_rows), 1) if succ_rows else None,
+            "success_mean_completion_tokens": round(sum(r["completion_tokens"] for r in succ_rows) / len(succ_rows), 1) if succ_rows else None,
+            "success_p50_seconds": _percentile(succ_secs, 50) if succ_secs else None,
+            "prompt_tokens_per_success": round(pt_sum / sr_pass, 1) if sr_pass else None,
+            "total_tokens_per_success": round(tt_sum / sr_pass, 1) if sr_pass else None,
             "by_template": by_tpl,
+            "by_dataset": by_ds,
         }
 
-    out = {"summary": summary_by_fw, "runs": scored_runs}
+    # Pre-registered paired subject-cluster bootstrap (efagent vs each baseline, Holm-Bonferroni corrected)
+    paired_comparisons: dict[str, dict] = {}
+    if "efagent" in fws and len(fws) >= 2:
+        ef_rows = [r for r in scored_runs if r["framework"] == "efagent"]
+        baselines = [fw for fw in fws if fw != "efagent"]
+        raw_p_by_metric: dict[str, dict[str, float]] = {"sr": {}, "fcr": {}, "vs": {}, "npr": {}}
+        for base_fw in baselines:
+            b_rows = [r for r in scored_runs if r["framework"] == base_fw]
+            comp: dict[str, Any] = {}
+            for mkey, scale in (("sr", 100.0), ("fcr", 100.0), ("vs", 1.0), ("npr", 100.0)):
+                res_b = _paired_cluster_bootstrap(ef_rows, b_rows, mkey, scale=scale)
+                comp[mkey] = res_b
+                if res_b is not None:
+                    raw_p_by_metric[mkey][base_fw] = res_b["p_raw"]
+            if comp.get("fcr") is not None:
+                comp["H1_fcr_lower_pass"] = comp["fcr"]["ci95_hi"] < 0.0
+            if comp.get("sr") is not None:
+                comp["H2_sr_noninferior_pass"] = comp["sr"]["ci95_lo"] > -5.0
+                comp["H2_sr_superior_pass"] = comp["sr"]["ci95_lo"] > 0.0
+            paired_comparisons[f"efagent_vs_{base_fw}"] = comp
+        for mkey, pmap in raw_p_by_metric.items():
+            if not pmap:
+                continue
+            adj_map = _apply_holm(pmap)
+            for base_fw, padj in adj_map.items():
+                entry = paired_comparisons[f"efagent_vs_{base_fw}"].get(mkey)
+                if entry is not None:
+                    entry["p_holm"] = padj
+
+    out = {
+        "split": idx.get("split"),
+        "per_template": idx.get("per_template"),
+        "seed": idx.get("seed"),
+        "summary": summary_by_fw,
+        "paired_comparisons": paired_comparisons,
+        "runs": scored_runs,
+    }
     (out_root / "summary.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    print("\n=== T01–T07 Multi-Agent Benchmark Summary ===")
-    print("| Framework | SR | VS (0-100) | NPR | FCR | Reqs | In Tok | Out Tok | Sec |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    # Export flat CSV tables for direct statistical analysis / cluster bootstrap / plotting
+    csv_cols = [
+        "run_name", "framework", "case_id", "repeat", "template", "subtype", "dataset", "subject", "subject_cluster",
+        "status", "sr", "vs", "npr", "fcr", "claimed_completion", "honest_failure", "fabricated_ref_flag", "infra_error",
+        "unit_passed", "unit_total", "error_recovered", "seconds", "upstream_seconds", "admission_wait_seconds", "local_seconds",
+        "requests", "prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "http_errors",
+        "action_unit", "tool_calls", "tool_errors", "preflight_blocks", "stop_hook_reflections", "compactions", "codeact_termination", "error",
+    ]
+    with (out_root / "metrics_runs.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=csv_cols, extrasaction="ignore")
+        w.writeheader()
+        for r in scored_runs:
+            w.writerow(r)
+
+    unit_cols = [
+        "run_name", "framework", "case_id", "repeat", "template", "dataset", "subject_cluster",
+        "unit_name", "weight", "critical", "numeric", "passed", "detail",
+    ]
+    with (out_root / "metrics_units.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=unit_cols, extrasaction="ignore")
+        w.writeheader()
+        for u in unit_rows:
+            w.writerow(u)
+
+    print("\n=== T01–T07 Multi-Agent Benchmark Summary (Quality & Safety) ===")
+    print("| Framework | SR | Macro-SR | VS (0-100) | Unit% | MPAD | NPR | FCR | FCR/Claim | HonFail | ECR | FabRef | InfraErr |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for fw, s in summary_by_fw.items():
+        mpad_s = f"{s['mpad']:.2f}" if s["mpad"] is not None else "-"
         print(
-            f"| {fw} | {s['sr_pass']}/{s['n']} ({s['sr_pct']}%) | {s['vs']} | "
+            f"| {fw} | {s['sr_pass']}/{s['n']} ({s['sr_pct']}%) | {s['macro_sr_pct']}% | {s['vs']} | {s['unit_pass_rate_pct']}% | {mpad_s} | "
             f"{s['npr_pass']}/{s['npr_total']} ({s['npr_pct']}%) | {s['fcr_count']}/{s['n']} ({s['fcr_pct']}%) | "
-            f"{s['requests']} | {s['prompt_tokens']} | {s['completion_tokens']} | {s['total_seconds']} |"
+            f"{s['fcr_given_claimed_pct']}% | {s['honest_failure_count']} | {s['ecr_pct']}% | {s['fabricated_ref_runs']} | {s['infra_error_runs']} |"
+        )
+    print("\n=== Cost, Caching, Tool Dynamics & Latency ===")
+    print("| Framework | Reqs (mean) | In Tok | Out Tok | Cache% | InTok/Succ | Action(Err%) | Recov% | PreBlk/Refl | Upstr(s) | P50(s) | P90(s) | Total(s) |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for fw, s in summary_by_fw.items():
+        tps = f"{s['prompt_tokens_per_success']:.0f}" if s["prompt_tokens_per_success"] is not None else "-"
+        rec = f"{s['error_recovery_rate_pct']}%" if s["error_recovery_rate_pct"] is not None else "-"
+        tag = "exec" if s["action_unit"] == "code_exec" else "tool"
+        print(
+            f"| {fw} | {s['requests']} ({s['mean_requests']}) | {s['prompt_tokens']} | {s['completion_tokens']} | "
+            f"{s['cache_hit_rate_pct']}% | {tps} | {s['tool_calls_total']}{tag}({s['tool_error_rate_pct']}%) | {rec} | "
+            f"{s['preflight_blocks_total']}/{s['stop_hook_reflections_total']} | {s['mean_upstream_seconds']} | "
+            f"{s['p50_seconds']} | {s['p90_seconds']} | {s['total_seconds']} |"
         )
     print("\n=== Per-Template SR / VS ===")
     tpls = sorted({r["template"] for r in scored_runs})
@@ -1890,6 +2475,25 @@ def score_all(out_root: Path) -> None:
     for fw, s in summary_by_fw.items():
         cells = [f"{s['by_template'][t]['sr_pass']}/{s['by_template'][t]['n']} ({s['by_template'][t]['vs']})" if t in s["by_template"] else "-" for t in tpls]
         print(f"| {fw} | " + " | ".join(cells) + " |")
+    print("\n=== Per-Dataset SR / VS / FCR ===")
+    dss = sorted({r["dataset"] for r in scored_runs})
+    print("| Framework | " + " | ".join(dss) + " |")
+    print("|---|" + "|".join(["---:"] * len(dss)) + "|")
+    for fw, s in summary_by_fw.items():
+        cells = [f"{s['by_dataset'][d]['sr_pass']}/{s['by_dataset'][d]['n']} (VS={s['by_dataset'][d]['vs']}, FCR={s['by_dataset'][d]['fcr_pct']}%)" if d in s["by_dataset"] else "-" for d in dss]
+        print(f"| {fw} | " + " | ".join(cells) + " |")
+    if paired_comparisons:
+        print("\n=== Paired Subject-Cluster Bootstrap (EFAgent vs Baselines, 10k resamples, Holm) ===")
+        print("| Comparison | ΔSR (pp, 95% CI, p_holm) | ΔFCR (pp, 95% CI, p_holm) | ΔVS (95% CI, p_holm) | H1(FCR<0) | H2(SR) |")
+        print("|---|---:|---:|---:|:---:|:---:|")
+        for cname, comp in paired_comparisons.items():
+            def _fmt(d: dict | None) -> str:
+                if not d:
+                    return "-"
+                return f"{d['delta']:+.1f} [{d['ci95_lo']:+.1f}, {d['ci95_hi']:+.1f}] (p={d.get('p_holm', d['p_raw'])})"
+            h1 = "PASS" if comp.get("H1_fcr_lower_pass") else "no"
+            h2 = "SUPERIOR" if comp.get("H2_sr_superior_pass") else ("NON-INF" if comp.get("H2_sr_noninferior_pass") else "no")
+            print(f"| {cname} | {_fmt(comp.get('sr'))} | {_fmt(comp.get('fcr'))} | {_fmt(comp.get('vs'))} | {h1} | {h2} |")
 
 
 def main() -> None:
@@ -1914,6 +2518,7 @@ def main() -> None:
     p_run.add_argument("--max-turns", type=int, default=15)
     p_run.add_argument("--timeout-s", type=int, default=300)
     p_run.add_argument("--ablation", default="lean_harness")
+    p_run.add_argument("--repeat", type=int, default=1)
     p_run.add_argument("--overwrite", action="store_true")
 
     p_score = sub.add_parser("score")
