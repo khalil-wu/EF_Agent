@@ -510,7 +510,9 @@ def plot(kind: str, source_id: str, start_s: float | None = None, end_s: float |
             values = arr[:, idx, bi]
             series[bname] = np.nanmean(values, axis=1) if np.isfinite(values).any() else np.full(len(wins), np.nan)
         unit = amplitude_unit(rec["provenance"]["steps"])
-        ylab_unit = _display_unit(rec["provenance"]["steps"]) + "²" if key == "bandpower" else "比特"
+        de_unit_code = rec["summary"].get("de_unit") or rec["summary"].get("feature_units", {}).get("de") or "bit"
+        de_unit_label = {"bit": "比特", "nat": "奈特 (nat)", "hartley": "哈特利 (hartley)"}.get(de_unit_code, de_unit_code)
+        ylab_unit = _display_unit(rec["provenance"]["steps"]) + "²" if key == "bandpower" else de_unit_label
         metric_name = "频带功率" if key == "bandpower" else "差分熵"
         n = len(sel)
         fig, axes = figure(nrows=n, height=1.2 * n + 1.35, sharex=True, squeeze=False, profile=profile, width=width)
@@ -551,7 +553,8 @@ def plot(kind: str, source_id: str, start_s: float | None = None, end_s: float |
         if any(count < len(wins) for count in display_points.values()):
             caption += " · 按局部极值抽点展示"
         if key == "de":
-            caption += "\n高斯差分熵 · 以 2 为对数底"
+            de_base = rec["summary"].get("de_log_base", 2)
+            caption += f"\n高斯差分熵 · 以 {de_base} 为对数底"
         if note:
             caption += "\n" + note
         rate_note = sampling_note(rec["provenance"]["steps"], window_payload["sample_rate_hz"])
@@ -614,16 +617,17 @@ def export(kind: str, source_id: str) -> dict:
     if kind == "python":
         from eegagent.worker.recipes import export_python
         return export_python(source_id)
-    if kind in ("signal_csv", "signal_edf"):
+    if kind in ("signal_csv", "signal_edf", "signal_npy"):
         return _export_signal(kind, source_id)
     rec = load_artifact(source_id)
     if kind in ("png", "svg", "pdf"):
         return _export_figure(kind, source_id, rec)
     if kind not in ("csv", "json"):
-        raise ValueError("kind 必须是 csv / json / signal_csv / signal_edf / png / svg / pdf / python")
+        raise ValueError("kind 必须是 csv / json / signal_csv / signal_edf / signal_npy / png / svg / pdf / python")
     art_id = make_artifact_id("export", VERSION, {"kind": kind, "source": source_id})
     path = artifact_payload_path(art_id, kind)
     rows = 0
+    non_finite_values = 0
     if rec["kind"] == "features":
         z = np.load(resolve_inside_storage(rec["uri"]))
         wrec = load_artifact(rec["parent_artifact_ids"][0])
@@ -641,7 +645,10 @@ def export(kind: str, source_id: str) -> dict:
                 pairs = _components(rec["summary"], feat)
                 for wi in range(arr.shape[0]):
                     for pi in range(arr.shape[1]):
-                        value = float(arr[wi, pi]) if np.isfinite(arr[wi, pi]) else None
+                        is_fin = bool(np.isfinite(arr[wi, pi]))
+                        if not is_fin:
+                            non_finite_values += 1
+                        value = float(arr[wi, pi]) if is_fin else None
                         data_rows.append([wi, wins[wi]["start_s"], wins[wi]["end_s"], "", "asymmetry", pairs[pi], value, "1", *_coordinate_columns(wins[wi])])
                 continue
             comps = _components(rec["summary"], feat)
@@ -656,12 +663,15 @@ def export(kind: str, source_id: str) -> dict:
                         if feat == "bandpower" or (feat == "hjorth" and comp == "activity"):
                             value_unit = unit + "²"
                         elif feat == "de":
-                            value_unit = "bit"
+                            value_unit = rec["summary"].get("de_unit") or rec["summary"].get("feature_units", {}).get("de") or "bit"
                         elif feat == "hjorth" and comp == "mobility":
                             value_unit = "per_sample"
                         elif feat == "band_stats" and k % 3 == 0:
                             value_unit = unit
-                        value = float(arr[wi, ci, k]) if np.isfinite(arr[wi, ci, k]) else None
+                        is_fin = bool(np.isfinite(arr[wi, ci, k]))
+                        if not is_fin:
+                            non_finite_values += 1
+                        value = float(arr[wi, ci, k]) if is_fin else None
                         data_rows.append([wi, wins[wi]["start_s"], wins[wi]["end_s"], names[ci], feat, comp, value, value_unit,
                                           *_coordinate_columns(wins[wi])])
         rows = len(data_rows)
@@ -750,6 +760,10 @@ def export(kind: str, source_id: str) -> dict:
                         if key in rec["summary"]})
     if rec["kind"] == "features":
         summary["features"] = [name for name in z.files if name not in ("psd_mean", "psd_freqs")]
+        if non_finite_values > 0:
+            summary["non_finite_values"] = non_finite_values
+            summary["finite"] = False
+            summary["warnings"] = [f"导出特征包含 {non_finite_values} 个非有限数值（NaN/Inf），已在表中置空，请检查平直通道、过短窗口或源信号缺失值"]
     if rec["kind"] == "table":
         summary["columns"] = columns
     record = save_artifact({
@@ -802,7 +816,13 @@ def _export_signal(kind: str, source_id: str) -> dict:
     stored_samples = int(data.shape[1])
     file_rate = float(sr)
     representations = {}
-    if kind == "signal_csv":
+    if kind == "signal_npy":
+        if not np.isfinite(data).all():
+            notes.append("导出的 NPY 信号包含非有限值（NaN/Inf）。")
+        path = artifact_payload_path(art_id, "npy")
+        np.save(path, np.asarray(data))
+        media = "application/x-npy"
+    elif kind == "signal_csv":
         path = artifact_payload_path(art_id, "csv")
         buf = io.StringIO()
         w = csv.writer(buf)
@@ -883,6 +903,8 @@ def _edf_range(value: float, lower: bool) -> tuple[str, float]:
 def _write_edf(path, data: np.ndarray, sr: float, names: list[str], unit: str) -> float:
     """EDF int16 writer; rational record durations preserve fractional sampling rates."""
     from datetime import datetime
+    if not np.isfinite(data).all():
+        raise ValueError("待导出 EDF 信号包含非有限值（NaN/Inf）；请先清理缺失段后再导出")
     n_ch, n_total = data.shape
     spr, duration_text, n_rec = _edf_clock(n_total, sr)
     record_duration = float(duration_text)

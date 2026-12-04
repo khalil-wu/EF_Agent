@@ -164,3 +164,34 @@ func TestPartialRequestsKeepModelChosenOperationsOutOfUserClaims(t *testing.T) {
 		t.Fatalf("model choice must still execute but not be claimed as the user's: %s", call.Args)
 	}
 }
+
+func TestManifestChannelNames1010LeadsAndMainsHzGrounding(t *testing.T) {
+	// 1. 50 Hz mains notch without the literal word "陷波" must be accepted, while "0.5-50 Hz 带通" must NOT invent notch.
+	sNotch := &agent.Session{PreprocessRequest: "先滤除 50 Hz 干扰，再做 1–40 Hz 四阶 Butterworth 带通，不增加其他处理。"}
+	planNotch := `{"source_id":"sig_123456","user_quote":"先滤除 50 Hz 干扰，再做 1–40 Hz 四阶 Butterworth 带通，不增加其他处理。","operations":["notch","bandpass"],"exact_operations":true,"full_record":true,"notch_hz":50,"bandpass_kind":"butterworth","bandpass_low_hz":1,"bandpass_high_hz":40,"bandpass_iir_order":4}`
+	if _, err := groundPreprocessOrder(sNotch, agent.ToolCall{Args: json.RawMessage(planNotch)}); err != nil {
+		t.Fatalf("50 Hz mains removal was falsely rejected: %v", err)
+	}
+	sBandOnly := &agent.Session{PreprocessRequest: "仅做 0.5-50 Hz 四阶 Butterworth 带通，不增加其他处理。"}
+	if _, err := groundPreprocessOrder(sBandOnly, agent.ToolCall{Args: json.RawMessage(planNotch)}); err == nil {
+		t.Fatal("0.5-50 Hz bandpass upper bound falsely authorized an unrequested 50 Hz notch")
+	}
+
+	// 2. 10-10 electrodes (FT7, TP8, POz) and custom Manifest.ChannelNames ("EEG_Left", "EEG_Right") must ground pick_channels.
+	s1010 := &agent.Session{
+		PreprocessRequest: "仅保留 FT7、TP8 和 POz，不增加其他处理。",
+		Manifests:         []*contracts.Manifest{{ManifestID: "sig_123456", ChannelNames: []string{"FT7", "TP8", "POz", "Cz"}}},
+	}
+	planPick := `{"source_id":"sig_123456","user_quote":"仅保留 FT7、TP8 和 POz","operations":["pick_channels"],"exact_operations":true,"full_record":true,"select_channels":["FT7","TP8","POz"]}`
+	if _, err := groundPreprocessOrder(s1010, agent.ToolCall{Args: json.RawMessage(planPick)}); err != nil {
+		t.Fatalf("10-10 electrode pick rejected: %v", err)
+	}
+	sCustom := &agent.Session{
+		PreprocessRequest: "仅保留 EEG_Left 与 EEG_Right，不增加其他处理。",
+		Manifests:         []*contracts.Manifest{{ManifestID: "sig_123456", ChannelNames: []string{"EEG_Left", "EEG_Right", "EOG_1"}}},
+	}
+	planCustom := `{"source_id":"sig_123456","user_quote":"仅保留 EEG_Left 与 EEG_Right","operations":["pick_channels"],"exact_operations":true,"full_record":true,"select_channels":["EEG_Left","EEG_Right"]}`
+	if _, err := groundPreprocessOrder(sCustom, agent.ToolCall{Args: json.RawMessage(planCustom)}); err != nil {
+		t.Fatalf("manifest-grounded custom channel names rejected: %v", err)
+	}
+}

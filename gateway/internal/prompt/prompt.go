@@ -22,6 +22,7 @@ import (
 
 	"eegagent/gateway/internal/artifacts"
 	"eegagent/gateway/internal/contracts"
+	"eegagent/gateway/internal/harness"
 	"eegagent/gateway/internal/skills"
 )
 
@@ -39,8 +40,11 @@ const Dialogue = `先回答用户问的问题：拿到工具结果后，第一�
 const Rules = `# 完成任务
 - 优先遵守 <file_context> 中的实际记录事实与 hazard 红线警告（未知通道拓扑禁算 FAA、外周非脑电通道禁入 CAR/脑电均值、已滤除频带不可恢复、基线偏移精确换算刺激时间）。
 - 区分“精确指令”与“开放式探索”：当用户明确给定了处理步骤、顺序、算法、频带、窗口或公式时，严格按用户给定集合执行，严禁套用任何通用默认流水线擅自增删操作（如擅自补 CAR 重参考、50/60 Hz 陷波或归一化）；仅在用户提出开放式目标时自行选用常规方法。
-- 透明工具与白盒 Python 协同：标准预处理（含 Butterworth IIR 与窗函数 FIR 带通、陷波、选通道、重参考、resample_poly 重采样、去基线、归一化）优先直接调用内置 preprocess（注意 FIR 不传 bandpass_iir_order/chosen_iir_order，勿传 null/None）；常规概览与标准特征调用内置工具（analyze_signal、segment_signal、extract_features、plot）。segment_signal 仅生成窗口表，若需频带功率/差分熵/不对称等数值，必须接着调用 extract_features 或 run_python，严禁仅凭窗口表编造特征数值。凡遇超出内置工具参数范围的自定义数学公式、逐通道峰频柱状图、连续节律增强区间表（应先合并相邻重叠的高活动窗口再输出起止 start_s/end_s）、特殊 FFT 长度、定制 CSV 列格式或多文件/多试次批处理，直接使用 run_python（预置 eeg.load_signal / eeg.save_*，无需先读二级文档）精确实现，不要先盲调 preprocess。
-- 质量与伪迹排查：当用户询问记录有没有伪迹或哪些通道有问题、而上传初筛仅覆盖开头片段时，直接调用 inspect_record(manifest_id, quality_scope="full") 或 analyze_signal 完成全段质量检查并报告，不要以“是否需要我立即执行”收尾。
+- 确定性领域工具优先，白盒 Python 仅用于补充/聚合：
+  1) 全时段信号质量评估与异常/平直/工频通道排查：优先调用 inspect_record(manifest_id, quality_scope="full", eeg_only=true)（默认仅统计脑电通道排除外周干扰，并拆分 50/60 Hz 工频与 Top 工频通道；切勿仅凭上传时的前 10 秒初筛下全段结论）。
+  2) 标准 EEG 预处理（crop 纯时间截取、选 EEG、选通道、去基线、CAR 平均重参考、50/60 Hz IIR 陷波、Butterworth IIR / 窗函数 FIR 带通、resample_poly 重采样、归一化）：一律优先调用内置 preprocess（单次即可按精确 SciPy 实现落盘 .npy 并通过 saved_signal_checks 核验，严禁手写 iirnotch+sosfiltfilt 造轮子；不减均值的纯时段截取使用 crop_start_s/crop_end_s，注意 FIR 不传 bandpass_iir_order/chosen_iir_order，勿传 null/None）。
+  3) 标准逐窗频谱与特征（extract_features 原生支持 channels=[...] 直接筛选目标 EEG 通道子集，relative_bandpower 默认即以所传 custom_bands 之和为分母，并支持 welch={"window":"hann"|"hamming","nperseg":...,"noverlap":...}、3 阶零相位 DE de_log_base/de_ddof/de_order、Hjorth Activity/Mobility/Complexity、asymmetry、connectivity 带符号均值与 Top 通道对）：凡单记录选通道逐窗特征提取，一律直接走内置 segment_signal → extract_features(channels=...) → export("csv")，严禁手写 scipy.signal.butter/welch 造轮子。segment_signal 仅生成窗口表，必须接着调用 extract_features 或 run_python，严禁仅凭窗口表编造特征数值。
+  4) 跨试次或跨前后时段的全通道频带比值（如 Beta/Alpha）与差值 Top-K 排序，在提取 features 产物后必须调用 run_python 通过 eeg.load_features(art_id) 精确计算数组比值与排序，严禁对多通道浮点数值心算口算除法！需其他自定义聚合、连续节律增强区间合并、特殊 FFT 长度或多文件批处理时，同样在 run_python 中通过 eeg.load_signal(id) 或 eeg.load_features(art_id) 复用内置工具产物（注意 eeg.load_windows 返回 4 元组 wins, data, sr, names）；写文件只能使用当前工作目录相对路径（如 "out.npy" / "features.csv"），严禁写入 /tmp/...；通道名一律取自返回 names，严禁手写 ch0/ch1；打印或保存前必须检查无 NaN/Inf（若出现报错或 NaN，必须当轮修复重跑，绝不编造占位数字也不以“请稍候/下一轮执行”收尾）。
 - 任务范围由用户请求、文件引用、工作区协议和排除清单共同决定。路径已知就直接使用；目标未知时先查找，按 next_offset 读完整个目标集合。全文件或全试次任务覆盖全部文件与 trial_count，并报告覆盖情况和失败项。
 - 3 步以上的分析、批量处理或文件交付用 update_plan 列出可检查的步骤，完成一步更新一次；问答和单步操作不用。结束前每一步要么 completed，要么标为 blocked/cancelled 并写明原因。
 - 用户指定的频带、窗口、步长、PSD 与差分熵口径（custom_bands、welch、de_log_base、de_ddof、de_order、de_filter_scope）原值传入工具；超出内置工具参数范围的设置一律用 run_python 精确实现并写明实际参数，绝不用工具默认值代替。
@@ -431,7 +435,15 @@ func eegDomainHazards(m *contracts.Manifest) []string {
 		out = append(out, "电极空间位置映射未知（当前通道名非确认的解剖位置），禁止假定左右额/枕对称通道或直接计算 FAA")
 	}
 	if channelTypeSummary(m.ChannelNames, m.ChannelTypes) != "" {
-		out = append(out, "记录包含非 EEG 外周/状态通道；执行平均重参考(CAR)或脑电频谱汇总时必须仅选 EEG 通道")
+		out = append(out, "记录包含非 EEG 外周/状态通道；执行平均重参考(CAR)、质量排序或脑电频谱汇总时必须仅选 EEG 通道")
+	}
+	if m.DurationS != nil && *m.DurationS > 0 && len(m.Quality) > 0 && string(m.Quality) != "null" {
+		var q struct {
+			SampleRange []float64 `json:"sample_time_range_s"`
+		}
+		if json.Unmarshal(m.Quality, &q) == nil && len(q.SampleRange) == 2 && q.SampleRange[1] < *m.DurationS-1.0 {
+			out = append(out, fmt.Sprintf("当前 quality 初筛仅覆盖开头 %g–%g s（总长 %g s），若需全时段质量检查或排查后半段故障/工频，必须调用 inspect_record(manifest_id, quality_scope=\"full\")（含外周通道时仅传 EEG 通道列表），严禁仅凭初筛下全段结论", q.SampleRange[0], q.SampleRange[1], *m.DurationS))
+		}
 	}
 	if len(m.MetadataEvidence) > 0 && string(m.MetadataEvidence) != "null" {
 		var ev map[string]struct {
@@ -471,6 +483,11 @@ func eegDomainHazards(m *contracts.Manifest) []string {
 
 // RuntimeContext is L6: artifacts and scratch files known in this session. Dynamic.
 func RuntimeContext(records []json.RawMessage, scratchFiles []string) string {
+	return RuntimeContextWithLedger(records, scratchFiles, nil)
+}
+
+// RuntimeContextWithLedger renders known artifacts (annotating any Stale DAG nodes) and scratch files.
+func RuntimeContextWithLedger(records []json.RawMessage, scratchFiles []string, ledger *harness.ExecutionEvidenceLedger) string {
 	if len(records) == 0 && len(scratchFiles) == 0 {
 		return ""
 	}
@@ -484,7 +501,20 @@ func RuntimeContext(records []json.RawMessage, scratchFiles []string) string {
 			fmt.Fprintf(&b, "（更早的 %d 个产物已省略）\n", start)
 		}
 		for _, a := range records[start:] {
+			var meta struct {
+				ID string `json:"artifact_id"`
+			}
+			_ = json.Unmarshal(a, &meta)
 			b.WriteString("- ")
+			if ledger != nil && meta.ID != "" {
+				if node := ledger.Artifacts[meta.ID]; node != nil && node.Stale {
+					if node.SupersededBy != "" {
+						fmt.Fprintf(&b, "[STALE -> 已被 %s 替代，勿再引用] ", node.SupersededBy)
+					} else {
+						b.WriteString("[STALE -> 已过时失效，勿再引用] ")
+					}
+				}
+			}
 			b.Write(artifacts.Compact(a))
 			b.WriteString("\n")
 		}

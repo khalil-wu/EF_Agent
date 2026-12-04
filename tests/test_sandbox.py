@@ -217,3 +217,84 @@ def test_run_python_child_sees_no_credentials(storage, monkeypatch):
     r = run_python(code, session_id="ses_env_scrub")
     assert r["status"] == "ok", r.get("error")
     assert (storage / "scratch" / "ses_env_scrub" / "env_clean.txt").read_text() == "clean"
+
+
+def test_sandbox_auto_inspects_corrupted_json_csv_npy_npz_and_emits_evidence(storage, commit_session):
+    from eegagent.worker.tools import run_tool
+
+    code = '''
+from pathlib import Path
+import json
+import numpy as np
+
+Path("bad_nan.json").write_text('{"alpha": NaN, "beta": "Infinity"}', encoding="utf-8")
+Path("bad_null.json").write_text(
+    json.dumps([{"channel": "Fp1", "alpha_power": 1.25}, {"channel": "Fp2", "alpha_power": None}]),
+    encoding="utf-8",
+)
+Path("empty.json").write_text("{}", encoding="utf-8")
+Path("empty.csv").write_text("channel,alpha_power\\n", encoding="utf-8")
+np.save("bad_arr.npy", np.array([1.0, np.nan, 3.0], dtype=np.float32))
+arrays = {f"k{i:02d}": np.ones((2, 3), dtype=np.float32) for i in range(20)}
+arrays["k19"][0, 1] = np.inf
+np.savez("many_keys.npz", **arrays)
+'''
+    res = run_tool("run_python", {"code": code, "_session_id": "ses_corrupt_audit"})
+    assert res["status"] == "ok", res.get("error")
+    by_title = {a["summary"]["title"]: a for a in res["artifacts"]}
+    for fname in ("bad_nan.json", "bad_null.json", "empty.json", "empty.csv", "bad_arr.npy", "many_keys.npz"):
+        assert fname in by_title, f"missing auto-registered artifact for {fname}"
+        insp = by_title[fname]["summary"]["inspection"]
+        assert insp["finite"] is False, f"{fname} should be marked finite=False: {insp}"
+        assert len(insp["sha256"]) == 64
+
+    assert by_title["bad_nan.json"]["summary"]["inspection"]["nan_count"] == 1
+    assert by_title["bad_nan.json"]["summary"]["inspection"]["inf_count"] == 1
+    assert by_title["bad_nan.json"]["summary"]["inspection"]["non_finite_paths"] == ["alpha", "beta"]
+    assert by_title["bad_null.json"]["summary"]["inspection"]["null_numeric_count"] == 1
+    assert by_title["bad_null.json"]["summary"]["inspection"]["non_finite_paths"] == ["[1].alpha_power"]
+    assert by_title["empty.json"]["summary"]["inspection"]["empty_payload"] is True
+    assert by_title["empty.csv"]["summary"]["inspection"]["empty_payload"] is True
+    assert by_title["bad_arr.npy"]["summary"]["inspection"]["nan_count"] == 1
+    assert by_title["many_keys.npz"]["summary"]["inspection"]["inf_count"] == 1
+    assert by_title["many_keys.npz"]["summary"]["inspection"]["non_finite_paths"] == ["k19"]
+
+    ev = res["execution_evidence"]
+    assert ev["tool"] == "run_python" and ev["succeeded"] is True
+    integrity = ev["integrity"]
+    assert integrity["all_finite"] is False
+    assert integrity["empty_payload"] is True
+    assert integrity["nan_count"] >= 2
+    assert integrity["inf_count"] >= 2
+    assert integrity["null_numeric_count"] >= 1
+    assert len(integrity["checked_files"]) >= 6
+
+    # Actionable error hints for load_windows 4-tuple unpack & scipy butter missing fs=sr
+    from eegagent.worker.processing import segment_signal
+    sig_path = storage / "uploads" / "hint_sig.npz"
+    np.savez(sig_path, data=np.ones((2, 512), dtype=np.float32), fs=128.0, unit="uV", ch_names=["Fp1", "Fp2"])
+    m_hint = inspect_record(str(sig_path))
+    w_hint = segment_signal(m_hint["manifest_id"], 2.0)["artifact"]["artifact_id"]
+    commit_session("ses_hint_unpack", [m_hint], [store.load_artifact(w_hint)])
+
+    err_unpack = run_python(f'a, b, c = eeg.load_windows("{w_hint}")', session_id="ses_hint_unpack")
+    assert err_unpack["status"] == "error"
+    assert "4 元组 (wins, data, sr, ch_names)" in err_unpack["error"]["message"]
+
+    err_butter = run_python("from scipy import signal as sps\nsps.butter(3, [8, 13], btype='bandpass', output='sos')", session_id="ses_hint_butter")
+    assert err_butter["status"] == "error"
+    assert "fs=sr" in err_butter["error"]["message"]
+
+    # Kind aliases in eeg.save_artifact
+    alias_res = run_python(
+        'r1 = eeg.save_artifact("json", {"faa": 0.12}, name="m_json")\n'
+        'r2 = eeg.save_artifact("metrics", {"acc": 0.9}, name="m_met")\n'
+        't1 = eeg.save_artifact("csv", [{"ch": "Fp1", "v": 1.0}], name="t_csv")\n'
+        't2 = eeg.save_artifact("dataframe", [{"ch": "Fp2", "v": 2.0}], name="t_df")\n',
+        session_id="ses_kind_aliases",
+    )
+    assert alias_res["status"] == "ok", alias_res.get("error")
+    alias_kinds = {a["summary"]["name"]: a["kind"] for a in alias_res["artifacts"]}
+    assert alias_kinds == {"m_json": "report", "m_met": "report", "t_csv": "table", "t_df": "table"}
+    bad_kind = run_python('eeg.save_artifact("bogus_kind", {"a": 1})', session_id="ses_kind_aliases")
+    assert bad_kind["status"] == "error" and "bogus_kind" in bad_kind["error"]["message"]

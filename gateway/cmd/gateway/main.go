@@ -16,9 +16,9 @@
 //	EEGAGENT_ADDR             default 127.0.0.1:8080
 //	EEGAGENT_RUN_TIMEOUT_MINUTES  default 30; per-message run limit
 //	EEGAGENT_MAX_TURNS        default 32
-//	EEGAGENT_COMPLETION_CHECKS  default 2; plan-closure/reference checks per run
+//	EEGAGENT_COMPLETION_CHECKS  default 3; deterministic BeforeStop checks per run
 //	EEGAGENT_COMPACT_TOKENS   default 60000;  EEGAGENT_COMPACT_KEEP default 8
-//	EEGAGENT_ABLATION         comma list: lean_harness,shared_tools,focused_tools,no_skills,no_retrieval,no_requires,no_compat_context,no_completion_check
+//	EEGAGENT_ABLATION         comma list: lean_harness,shared_tools,focused_tools,no_skills,no_retrieval,no_requires,no_compat_context,no_completion_check,no_preflight_contract,no_evidence_ledger,no_dag_invalidation
 package main
 
 import (
@@ -34,6 +34,7 @@ import (
 
 	"eegagent/gateway/internal/agent"
 	"eegagent/gateway/internal/contracts"
+	"eegagent/gateway/internal/domain/eeg"
 	"eegagent/gateway/internal/hooks"
 	"eegagent/gateway/internal/llm"
 	"eegagent/gateway/internal/prompt"
@@ -161,23 +162,30 @@ func main() {
 		log.Fatal("EEGAGENT_LLM_PROXY must be environment or direct")
 	}
 	log.Printf("model=%s proxy=%s", model, proxyMode)
-	hk := hooks.Build(all, storageDir, retriever)
-	if ablation["no_requires"] {
-		hk.BeforeTool = hooks.VisibilityOnly(all)
+	eegOpts := eeg.Options{
+		DisableRequires:          ablation["no_requires"],
+		DisablePreflightContract: ablation["no_preflight_contract"],
+		DisableEvidenceLedger:    ablation["no_evidence_ledger"],
+		DisableDAGInvalidation:   ablation["no_dag_invalidation"],
+		DisableCompletionCheck:   ablation["no_completion_check"],
 	}
+	hk := hooks.BuildWithOptions(all, storageDir, retriever, eegOpts)
 	if !ablation["no_completion_check"] {
-		hk.FinishTurn = hooks.PreprocessingCompletionCheck(storageDir, envInt("EEGAGENT_COMPLETION_CHECKS", 2))
+		hk.FinishTurn = hooks.PreprocessingCompletionCheckWithOptions(storageDir, envInt("EEGAGENT_COMPLETION_CHECKS", 3), eegOpts)
 	}
 	var hiddenTools func(*agent.Session) map[string]bool
 	if ablation["lean_harness"] {
 		hiddenTools = hooks.HiddenModelTools
 	}
 	cfg := agent.Config{
-		HiddenTools: hiddenTools,
-		LLM:         llmClient,
-		Executor:    wc,
-		AllTools:    all,
-		Skills:      sk,
+		HiddenTools:              hiddenTools,
+		LLM:                      llmClient,
+		Executor:                 wc,
+		AllTools:                 all,
+		Skills:                   sk,
+		DisablePreflightContract: ablation["no_preflight_contract"],
+		DisableEvidenceLedger:    ablation["no_evidence_ledger"],
+		DisableDAGInvalidation:   ablation["no_dag_invalidation"],
 		SystemFn: func(s *agent.Session) string {
 			var hidden map[string]bool
 			if ablation["lean_harness"] {
@@ -202,7 +210,11 @@ func main() {
 			if ablation["lean_harness"] && len(hooks.StaticHiddenModelTools(s)) > 0 && len(hooks.HiddenModelTools(s)) == 0 {
 				parts = append(parts, "<unlocked_tools>\n已动态解锁识别模型工具：check_model_compat、list_models、route_model、run_model、recognize_emotion（详见当前 function 定义）。\n</unlocked_tools>")
 			}
-			if rc := prompt.RuntimeContext(s.Artifacts, s.ScratchFiles); rc != "" {
+			var ledgerForCtx = s.Ledger
+			if ablation["no_dag_invalidation"] || ablation["no_evidence_ledger"] {
+				ledgerForCtx = nil
+			}
+			if rc := prompt.RuntimeContextWithLedger(s.Artifacts, s.ScratchFiles, ledgerForCtx); rc != "" {
 				parts = append(parts, rc)
 			}
 			if !ablation["no_retrieval"] {

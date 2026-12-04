@@ -193,7 +193,7 @@ func budgetToolResult(result json.RawMessage, limit int) json.RawMessage {
 		return result
 	}
 	keep := map[string]json.RawMessage{"budget_limited": json.RawMessage("true")}
-	for _, key := range []string{"status", "artifact_id", "source_id", "source_manifest_ids", "parent_artifact_ids", "parents", "source", "signal", "analysis", "axis", "unit", "components", "component_units", "part", "channel", "aggregation", "start", "total", "manifest", "error", "code_path", "full_output_path", "run_id", "elapsed_s", "files", "workspace_file", "task", "manifest_id", "video_manifest_id", "selected_model", "video_alignment", "sync_offset_s", "requested_range", "prediction_executed", "analysis_available", "result_links"} {
+	for _, key := range []string{"status", "range_quality", "quality", "channel_means", "channel_means_note", "preprocess_verification", "artifact_id", "source_id", "source_manifest_ids", "parent_artifact_ids", "parents", "source", "signal", "analysis", "axis", "unit", "components", "component_units", "part", "channel", "aggregation", "start", "total", "manifest", "error", "code_path", "full_output_path", "run_id", "elapsed_s", "files", "workspace_file", "task", "manifest_id", "video_manifest_id", "selected_model", "video_alignment", "sync_offset_s", "requested_range", "prediction_executed", "analysis_available", "result_links"} {
 		if value, exists := full[key]; exists {
 			keep[key] = value
 		}
@@ -306,6 +306,13 @@ func budgetToolResult(result json.RawMessage, limit int) json.RawMessage {
 		minimum = oneRowBody()
 	}
 	if len(minimum) > limit {
+		if rawMan, hasMan := keep["manifest"]; hasMan {
+			_, hasRangeQuality := keep["range_quality"]
+			keep["manifest"] = compactManifestForBudget(rawMan, hasRangeQuality)
+			minimum = oneRowBody()
+		}
+	}
+	if len(minimum) > limit {
 		// Drop a duplicate descriptive summary before removing the last usable numerical row.
 		delete(keep, "summary")
 	}
@@ -334,3 +341,28 @@ func truncateStdoutHeadTail(raw json.RawMessage, headBytes, tailBytes int) json.
 	}
 	return encoded
 }
+
+func compactManifestForBudget(raw json.RawMessage, supersedeInitialQuality bool) json.RawMessage {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil || m == nil {
+		return raw
+	}
+	compact := map[string]json.RawMessage{}
+	for _, k := range []string{"manifest_id", "modality", "original_name", "source_path", "source_format", "dataset", "sample_rate_hz", "n_channels", "n_samples", "duration_s", "channel_names", "channel_types", "signal_kind", "n_segments", "time_axis", "reference", "unit", "channel_layout", "trial_index", "trial_count"} {
+		if v, ok := m[k]; ok {
+			compact[k] = v
+		}
+	}
+	if supersedeInitialQuality {
+		compact["quality"] = json.RawMessage(`{"scope":"initial_sample","superseded_by":"range_quality"}`)
+	} else if q, ok := m["quality"]; ok && len(q) < 2000 {
+		compact[kQualityKey] = q
+	}
+	out, err := json.Marshal(compact)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+const kQualityKey = "quality"

@@ -14,6 +14,7 @@ import (
 
 	"eegagent/gateway/internal/agent"
 	"eegagent/gateway/internal/contracts"
+	"eegagent/gateway/internal/harness"
 	"eegagent/gateway/internal/llm"
 	"eegagent/gateway/internal/skills"
 )
@@ -30,10 +31,13 @@ type Snapshot struct {
 	VisionModel       string                     `json:"vision_model,omitempty"`
 	ImageObservations map[string]string          `json:"image_observations,omitempty"`
 	WorkspaceID       string                     `json:"workspace_id,omitempty"`
-	ActiveSkill       string                     `json:"active_skill"`
-	Plan              []agent.PlanStep           `json:"plan,omitempty"`
-	PreprocessRequest string                     `json:"preprocess_request,omitempty"`
-	Preprocessing     []*agent.PreprocessState   `json:"preprocessing,omitempty"`
+	ActiveSkill        string                            `json:"active_skill"`
+	Plan               []agent.PlanStep                  `json:"plan,omitempty"`
+	CurrentUserRequest string                            `json:"current_user_request,omitempty"`
+	DomainState        map[string]json.RawMessage        `json:"domain_state,omitempty"`
+	Ledger             *harness.ExecutionEvidenceLedger  `json:"ledger,omitempty"`
+	PreprocessRequest  string                            `json:"preprocess_request,omitempty"`
+	Preprocessing      []*agent.PreprocessState          `json:"preprocessing,omitempty"`
 	Messages          []llm.Message              `json:"messages"`
 	ArchivedMessages  []llm.Message              `json:"archived_messages,omitempty"`
 	Manifests         []*contracts.Manifest      `json:"manifests"`
@@ -89,6 +93,9 @@ func Save(storage string, s *agent.Session) error {
 	snap.WorkspaceID = s.WorkspaceID
 	snap.PendingInput = s.PendingInput
 	snap.Plan = s.Plan
+	snap.CurrentUserRequest = s.CurrentUserRequest
+	snap.DomainState = s.DomainState
+	snap.Ledger = s.Ledger
 	snap.PreprocessRequest, snap.Preprocessing = s.PreprocessRequest, s.Preprocessing
 	snap.Running = s.Running
 	snap.ParentSessionID, snap.DeletedAt = s.ParentSessionID, s.DeletedAt
@@ -156,7 +163,12 @@ func Load(storage, id string, sk []*skills.Skill) (*agent.Session, error) {
 	s.WorkspaceID = snap.WorkspaceID
 	s.PendingInput = snap.PendingInput
 	s.Plan = snap.Plan
+	s.CurrentUserRequest = snap.CurrentUserRequest
+	s.DomainState = snap.DomainState
+	s.Ledger = snap.Ledger
 	s.PreprocessRequest, s.Preprocessing = snap.PreprocessRequest, snap.Preprocessing
+	st := s.LoadPreprocessDomainState()
+	s.SavePreprocessDomainState(st)
 	if snap.Running {
 		s.LastStopped = true
 	} // A saved active run was interrupted by process exit.

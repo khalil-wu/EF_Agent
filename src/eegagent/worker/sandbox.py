@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -17,7 +18,7 @@ import time
 from pathlib import Path
 
 from eegagent.worker.files import data_dirs, scratch_dir, readable_roots
-from eegagent.worker.store import artifact_payload_path, ensure_layout, make_artifact_id, save_artifact, storage_dir
+from eegagent.worker.store import artifact_payload_path, ensure_layout, make_artifact_id, save_artifact, sha256_of_file, storage_dir
 
 VERSION = "1.3"
 MAX_LINES = 2000
@@ -28,6 +29,7 @@ INTERNAL_PREFIXES = (".run_", ".mpl", ".tmp", ".home")
 INTERNAL_SUFFIXES = (".out", ".result.json", ".cfg.json", ".pyc")
 DELIVERY_FORMATS = {
     ".csv": ("table", "text/csv"), ".tsv": ("table", "text/tab-separated-values"),
+    ".npy": ("table", "application/x-npy"), ".npz": ("table", "application/x-npz"),
     ".json": ("report", "application/json"), ".md": ("report", "text/markdown"),
     ".txt": ("report", "text/plain"), ".html": ("report", "text/html"),
     ".pdf": ("report", "application/pdf"), ".py": ("report", "text/x-python"),
@@ -36,6 +38,41 @@ DELIVERY_FORMATS = {
     ".png": ("plot", "image/png"), ".jpg": ("plot", "image/jpeg"),
     ".jpeg": ("plot", "image/jpeg"), ".svg": ("plot", "image/svg+xml"), ".webp": ("plot", "image/webp"),
 }
+
+_OPTIONAL_META_COLS = frozenset({
+    "channel", "unit", "label", "label_text", "valence", "arousal", "assessment_status", "rationale",
+    "error", "flat_channels", "notes", "note", "window_end", "epoch_index", "epoch_start_s", "epoch_end_s",
+    "video_manifest_id", "video_start_s", "video_end_s", "sync_offset_s", "video_role", "model_id",
+    "model_version", "run_id", "score_kind", "calibration_status", "weight_sha256", "input_recipe",
+    "evaluation_status", "checkpoint_selection", "split_protocol", "original_time_ranges_s",
+    "aggregation", "calibration", "shading", "unit_note", "sample_rate_note", "time_axis",
+    "alpha_cf_hz", "peak_hz", "line_noise_ratio", "line_noise_50hz_ratio", "line_noise_60hz_ratio",
+    "hf_noise_ratio", "changed_fraction", "relative_rms_change", "absolute_threshold", "threshold_unit",
+    "trial", "trial_id", "trial_index", "subject_id", "source_path", "vision_path", "description", "caption",
+    "max_windows", "max_trials", "start_s", "end_s", "metrics", "source_commit", "file_uri", "sha256",
+    "n_components", "ransac", "baseline_duration_s", "order", "lowpass_hz", "highpass_hz",
+})
+_CONFIG_CONTAINER_KEYS = frozenset({"model", "window_support", "provenance", "params", "requested_range", "fit_filter_applied"})
+_TEXT_COL_HINTS = (
+    "name", "id", "path", "file", "status", "type", "kind", "mode", "desc", "title", "text",
+    "reason", "step", "pair", "channel", "band", "unit", "label", "higher", "method", "source", "format",
+)
+_NUMERIC_KEY_HINTS = (
+    "value", "score", "mean", "std", "median", "min", "max", "rms", "power", "de", "hjorth",
+    "mobility", "complexity", "activity", "entropy", "corr", "faa", "asymmetry", "diff",
+    "ratio", "amplitude", "latency", "freq", "hz",
+)
+_NON_FINITE_NAN = frozenset({"nan", "+nan", "-nan"})
+_NON_FINITE_INF = frozenset({"inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"})
+
+
+def _is_numeric_semantic_key(name: str) -> bool:
+    cname = name.strip().lower()
+    if not cname or cname in _OPTIONAL_META_COLS:
+        return False
+    if cname in ("value", "r", "faa") or cname.startswith(("score:", "value:")):
+        return True
+    return any(h in cname for h in _NUMERIC_KEY_HINTS) and not any(t in cname for t in _TEXT_COL_HINTS)
 
 
 def tail_truncate(text: str, max_lines: int = MAX_LINES, max_bytes: int = MAX_BYTES) -> tuple[str, bool]:
@@ -78,63 +115,370 @@ def _next_index(scratch: Path) -> int:
     return n + 1
 
 
+def _inspect_tabular_rows(header: list[str], iterable_rows) -> dict:
+    ncols = len(header)
+    col_empty = [0] * ncols
+    col_numeric = [0] * ncols
+    col_string = [0] * ncols
+    rows = 0
+    nan_count = 0
+    inf_count = 0
+    non_finite_paths: list[str] = []
+    first_row = None
+    last_row = None
+    for row in iterable_rows:
+        rows += 1
+        preview = [str(c) if c is not None else "" for c in row[:8]]
+        if first_row is None:
+            first_row = preview
+        last_row = preview
+        for ci, cell in enumerate(row):
+            col_label = (str(header[ci]).strip() if ci < ncols else "") or f"col_{ci}"
+            if cell is None:
+                if ci < ncols:
+                    col_empty[ci] += 1
+                continue
+            if isinstance(cell, bool):
+                if ci < ncols:
+                    col_string[ci] += 1
+                continue
+            if isinstance(cell, (int, float)):
+                if math.isnan(cell):
+                    nan_count += 1
+                    if col_label not in non_finite_paths and len(non_finite_paths) < 5:
+                        non_finite_paths.append(col_label)
+                elif math.isinf(cell):
+                    inf_count += 1
+                    if col_label not in non_finite_paths and len(non_finite_paths) < 5:
+                        non_finite_paths.append(col_label)
+                elif ci < ncols:
+                    col_numeric[ci] += 1
+                continue
+            s = str(cell).strip()
+            low = s.lower()
+            if low in _NON_FINITE_NAN:
+                nan_count += 1
+                if col_label not in non_finite_paths and len(non_finite_paths) < 5:
+                    non_finite_paths.append(col_label)
+            elif low in _NON_FINITE_INF:
+                inf_count += 1
+                if col_label not in non_finite_paths and len(non_finite_paths) < 5:
+                    non_finite_paths.append(col_label)
+            elif low in ("", "null", "none"):
+                if ci < ncols:
+                    col_empty[ci] += 1
+            else:
+                if ci < ncols:
+                    try:
+                        val = float(s)
+                        if math.isnan(val):
+                            nan_count += 1
+                            if col_label not in non_finite_paths and len(non_finite_paths) < 5:
+                                non_finite_paths.append(col_label)
+                        elif math.isinf(val):
+                            inf_count += 1
+                            if col_label not in non_finite_paths and len(non_finite_paths) < 5:
+                                non_finite_paths.append(col_label)
+                        else:
+                            col_numeric[ci] += 1
+                    except ValueError:
+                        col_string[ci] += 1
+    null_numeric_count = 0
+    for ci, col_name in enumerate(header):
+        raw_cname = str(col_name).strip() or f"col_{ci}"
+        cname = raw_cname.lower()
+        if cname in _OPTIONAL_META_COLS or col_empty[ci] == 0:
+            continue
+        if (col_numeric[ci] > 0 and col_string[ci] == 0) or (rows > 0 and col_empty[ci] == rows and _is_numeric_semantic_key(cname)):
+            null_numeric_count += col_empty[ci]
+            if raw_cname not in non_finite_paths and len(non_finite_paths) < 5:
+                non_finite_paths.append(raw_cname)
+    bad_cells = nan_count + inf_count
+    empty_payload = rows == 0
+    if empty_payload and not non_finite_paths:
+        non_finite_paths.append("<empty_table>")
+    finite = (bad_cells == 0) and (null_numeric_count == 0) and (not empty_payload)
+    info: dict = {
+        "rows": rows,
+        "columns": [str(c) for c in header[:24]],
+        "empty_payload": empty_payload,
+        "non_finite_cells": bad_cells,
+        "nan_count": nan_count,
+        "inf_count": inf_count,
+        "null_numeric_count": null_numeric_count,
+        "has_null_numerics": null_numeric_count > 0,
+        "non_finite_paths": non_finite_paths[:5],
+        "finite": finite,
+    }
+    if first_row is not None:
+        info["first_row_preview"] = first_row
+    if rows > 1 and last_row is not None:
+        info["last_row_preview"] = last_row
+    return info
+
+
 def inspect_payload_file(path: Path) -> dict | None:
-    """Deterministic physical check of a saved table or array so the agent sees row counts, columns, shapes, and NaN/Inf before finishing."""
+    """Deterministic physical check of a saved table, JSON, or array (row counts, shapes, NaN/Inf, empty payloads, null numerics)."""
     try:
-        size = path.stat().st_size
+        st = path.stat()
+        size = st.st_size
     except OSError:
         return None
     suffix = path.suffix.lower()
+    ext = suffix.lstrip(".")
+    try:
+        sha = sha256_of_file(path)
+    except OSError:
+        sha = ""
     if size == 0:
-        return {"size_bytes": 0, "empty_file": True}
+        return {
+            "ext": ext, "size_bytes": 0, "sha256": sha,
+            "empty_file": True, "empty_payload": True, "finite": False,
+            "nan_count": 0, "inf_count": 0, "null_numeric_count": 0,
+        }
     if suffix in (".csv", ".tsv"):
         import csv
         delim = "\t" if suffix == ".tsv" else ","
         try:
-            with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
                 reader = csv.reader(fh, delimiter=delim)
                 header = next(reader, None)
+                while header is not None and len(header) == 1 and header[0].lstrip().startswith(("#", "%")):
+                    header = next(reader, None)
                 if header is None:
-                    return {"size_bytes": size, "rows": 0, "columns": []}
-                rows = 0
-                bad_cells = 0
-                first_row = None
-                last_row = None
-                for row in reader:
-                    rows += 1
-                    if first_row is None:
-                        first_row = row[:8]
-                    last_row = row[:8]
-                    for cell in row:
-                        low = cell.strip().lower()
-                        if low in ("nan", "inf", "-inf", "+inf"):
-                            bad_cells += 1
-                info: dict = {"rows": rows, "columns": header[:24], "non_finite_cells": bad_cells, "finite": bad_cells == 0}
-                if first_row is not None:
-                    info["first_row_preview"] = first_row
-                if rows > 1 and last_row is not None:
-                    info["last_row_preview"] = last_row
-                return info
+                    return {
+                        "ext": ext, "size_bytes": size, "sha256": sha, "rows": 0, "columns": [],
+                        "empty_payload": True, "non_finite_cells": 0, "nan_count": 0,
+                        "inf_count": 0, "null_numeric_count": 0, "has_null_numerics": False, "finite": False,
+                    }
+                info = _inspect_tabular_rows(header, reader)
+                return {"ext": ext, "size_bytes": size, "sha256": sha, **info}
         except Exception:  # noqa: BLE001
-            return {"size_bytes": size}
+            return {"ext": ext, "size_bytes": size, "sha256": sha, "empty_payload": False, "finite": False,
+                    "nan_count": 0, "inf_count": 0, "null_numeric_count": 0}
+    if suffix == ".json":
+        try:
+            raw = path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            return None
+        if not raw.strip():
+            return {
+                "ext": "json", "size_bytes": size, "sha256": sha,
+                "empty_file": True, "empty_payload": True, "finite": False,
+                "nan_count": 0, "inf_count": 0, "null_numeric_count": 0,
+            }
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {
+                "ext": "json", "size_bytes": size, "sha256": sha, "invalid_json": True,
+                "empty_payload": False, "finite": False, "nan_count": 0, "inf_count": 0, "null_numeric_count": 0,
+            }
+        if isinstance(parsed, dict) and set(parsed.keys()) <= {"columns", "rows"} and isinstance(parsed.get("columns"), list) and isinstance(parsed.get("rows"), list):
+            rows_list = parsed["rows"]
+            if not rows_list or isinstance(rows_list[0], list):
+                info = _inspect_tabular_rows([str(c) for c in parsed["columns"]], rows_list)
+                return {"ext": "json", "size_bytes": size, "sha256": sha, **info}
+        empty_payload = parsed is None or parsed == {} or parsed == []
+        nan_count = 0
+        inf_count = 0
+        null_numeric_count = 0
+        numeric_count = 0
+        string_leaf_count = 0
+        non_finite_paths: list[str] = []
+
+        def _add_path(p: str) -> None:
+            clean_p = p.lstrip("$.") or "$"
+            if clean_p not in non_finite_paths and len(non_finite_paths) < 5:
+                non_finite_paths.append(clean_p)
+
+        def _walk(node, key_name: str = "", in_config: bool = False, jpath: str = "$") -> None:
+            nonlocal nan_count, inf_count, null_numeric_count, numeric_count, string_leaf_count
+            if isinstance(node, bool):
+                return
+            if isinstance(node, (int, float)):
+                if math.isnan(node):
+                    nan_count += 1
+                    _add_path(jpath)
+                elif math.isinf(node):
+                    inf_count += 1
+                    _add_path(jpath)
+                else:
+                    numeric_count += 1
+                return
+            if isinstance(node, str):
+                low = node.strip().lower()
+                if low in _NON_FINITE_NAN:
+                    nan_count += 1
+                    _add_path(jpath)
+                elif low in _NON_FINITE_INF:
+                    inf_count += 1
+                    _add_path(jpath)
+                elif low:
+                    string_leaf_count += 1
+                return
+            if node is None:
+                if not in_config and key_name and _is_numeric_semantic_key(key_name):
+                    null_numeric_count += 1
+                    _add_path(jpath)
+                return
+            if isinstance(node, list):
+                if node and all(isinstance(item, dict) for item in node):
+                    key_has_num: dict[str, int] = {}
+                    key_has_str: dict[str, int] = {}
+                    key_nulls: dict[str, int] = {}
+                    key_first_null_path: dict[str, str] = {}
+                    for idx, item in enumerate(node):
+                        row_path = f"{jpath}[{idx}]"
+                        for k, v in item.items():
+                            ks = str(k)
+                            child_path = f"{row_path}.{ks}"
+                            if v is None:
+                                key_nulls[ks] = key_nulls.get(ks, 0) + 1
+                                key_first_null_path.setdefault(ks, child_path)
+                            elif not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v):
+                                key_has_num[ks] = key_has_num.get(ks, 0) + 1
+                            elif isinstance(v, str) and v.strip().lower() not in (_NON_FINITE_NAN | _NON_FINITE_INF):
+                                key_has_str[ks] = key_has_str.get(ks, 0) + 1
+                            _walk(v, "" if v is None else ks, in_config, child_path)
+                    if not in_config:
+                        for ks, n_null in key_nulls.items():
+                            kl = ks.strip().lower()
+                            if kl in _OPTIONAL_META_COLS:
+                                continue
+                            if (key_has_num.get(ks, 0) > 0 and key_has_str.get(ks, 0) == 0) or _is_numeric_semantic_key(ks):
+                                null_numeric_count += n_null
+                                _add_path(key_first_null_path.get(ks, ks))
+                else:
+                    for idx, item in enumerate(node):
+                        _walk(item, "", in_config, f"{jpath}[{idx}]")
+                return
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    ks = str(k)
+                    child_cfg = in_config or (ks.strip().lower() in _CONFIG_CONTAINER_KEYS)
+                    child_path = f"{jpath}.{ks}" if jpath != "$" else ks
+                    _walk(v, ks, child_cfg, child_path)
+
+        _walk(parsed)
+        if empty_payload and not non_finite_paths:
+            non_finite_paths.append("<empty_json>")
+        all_null_numerics = (not empty_payload) and (numeric_count == 0) and (null_numeric_count > 0)
+        finite = (not empty_payload) and (nan_count == 0) and (inf_count == 0) and (null_numeric_count == 0) and (not all_null_numerics)
+        info_json: dict = {
+            "ext": "json",
+            "size_bytes": size,
+            "sha256": sha,
+            "empty_payload": empty_payload,
+            "non_finite_cells": nan_count + inf_count,
+            "nan_count": nan_count,
+            "inf_count": inf_count,
+            "null_numeric_count": null_numeric_count,
+            "has_null_numerics": null_numeric_count > 0,
+            "non_finite_paths": non_finite_paths[:5],
+            "numeric_count": numeric_count,
+            "finite": finite,
+        }
+        if isinstance(parsed, list):
+            info_json["rows"] = len(parsed)
+        elif isinstance(parsed, dict) and isinstance(parsed.get("rows"), list):
+            info_json["rows"] = len(parsed["rows"])
+        return info_json
     if suffix in (".npy", ".npz"):
         import numpy as np
         try:
             loaded = np.load(path, allow_pickle=False)
             if isinstance(loaded, np.ndarray):
-                finite = bool(np.isfinite(loaded).all()) if np.issubdtype(loaded.dtype, np.number) else True
-                return {"shape": list(loaded.shape), "dtype": str(loaded.dtype), "finite": finite}
+                empty_payload = loaded.size == 0
+                nan_c = int(np.isnan(loaded).sum()) if np.issubdtype(loaded.dtype, np.number) else 0
+                inf_c = int(np.isinf(loaded).sum()) if np.issubdtype(loaded.dtype, np.number) else 0
+                finite = (nan_c == 0) and (inf_c == 0) and (not empty_payload)
+                nf_npy = ["<empty_array>"] if empty_payload else (["<array>"] if not finite else [])
+                return {
+                    "ext": "npy", "size_bytes": size, "sha256": sha,
+                    "shape": list(loaded.shape), "dtype": str(loaded.dtype),
+                    "empty_payload": empty_payload, "finite": finite,
+                    "nan_count": nan_c, "inf_count": inf_c, "null_numeric_count": 0,
+                    "non_finite_paths": nf_npy,
+                }
             shapes = {}
-            all_finite = True
-            for key in loaded.files[:16]:
+            total_nan = 0
+            total_inf = 0
+            total_elems = 0
+            nf_npz: list[str] = []
+            for key in loaded.files:
                 arr = loaded[key]
                 shapes[key] = list(arr.shape)
-                if np.issubdtype(arr.dtype, np.number) and not bool(np.isfinite(arr).all()):
-                    all_finite = False
-            return {"arrays": shapes, "finite": all_finite}
+                total_elems += int(arr.size)
+                k_nan = 0
+                k_inf = 0
+                if np.issubdtype(arr.dtype, np.number):
+                    k_nan = int(np.isnan(arr).sum())
+                    k_inf = int(np.isinf(arr).sum())
+                    total_nan += k_nan
+                    total_inf += k_inf
+                if (k_nan > 0 or k_inf > 0 or arr.size == 0) and len(nf_npz) < 5:
+                    nf_npz.append(str(key))
+            empty_payload = len(loaded.files) == 0 or total_elems == 0
+            if empty_payload and not nf_npz:
+                nf_npz.append("<empty_npz>")
+            all_finite = (total_nan == 0) and (total_inf == 0) and (not empty_payload)
+            return {
+                "ext": "npz", "size_bytes": size, "sha256": sha,
+                "arrays": shapes, "empty_payload": empty_payload, "finite": all_finite,
+                "nan_count": total_nan, "inf_count": total_inf, "null_numeric_count": 0,
+                "non_finite_paths": nf_npz[:5],
+            }
         except Exception:  # noqa: BLE001
-            return {"size_bytes": size}
+            return {
+                "ext": ext, "size_bytes": size, "sha256": sha,
+                "empty_payload": False, "finite": False, "nan_count": 0, "inf_count": 0, "null_numeric_count": 0,
+                "non_finite_paths": ["<corrupted_binary>"],
+            }
     return None
+
+
+verify_payload = inspect_payload_file
+
+
+def verify_file_entry(path: Path, artifact_id: str = "") -> dict | None:
+    """Build a canonical checked_files entry for execution_evidence.integrity across any file format."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    insp = inspect_payload_file(path)
+    if insp is not None:
+        return {
+            "path": str(path),
+            "artifact_id": artifact_id,
+            "ext": insp.get("ext") or path.suffix.lstrip(".").lower(),
+            "size_bytes": int(insp.get("size_bytes", size)),
+            "sha256": insp.get("sha256") or sha256_of_file(path),
+            "finite": bool(insp.get("finite", True)),
+            "empty_payload": bool(insp.get("empty_payload", size == 0)),
+            "nan_count": int(insp.get("nan_count", 0)),
+            "inf_count": int(insp.get("inf_count", 0)),
+            "null_numeric_count": int(insp.get("null_numeric_count", 0)),
+            "non_finite_paths": [str(p) for p in (insp.get("non_finite_paths") or [])][:5],
+        }
+    try:
+        sha = sha256_of_file(path)
+    except OSError:
+        sha = ""
+    return {
+        "path": str(path),
+        "artifact_id": artifact_id,
+        "ext": path.suffix.lstrip(".").lower(),
+        "size_bytes": size,
+        "sha256": sha,
+        "finite": size > 0,
+        "empty_payload": size == 0,
+        "nan_count": 0,
+        "inf_count": 0,
+        "null_numeric_count": 0,
+        "non_finite_paths": ["<empty_file>"] if size == 0 else [],
+    }
 
 
 def _deliver_files(result: dict, files: list[str], scratch: Path, session_id: str, run_id: str, code_sha: str) -> list[dict]:
@@ -338,6 +682,14 @@ def _run_python(code: str, session_id: str, timeout_s: float | None, label: str 
         "artifacts": _deliver_files(result, files, scratch, sid, run_id, code_sha), "files": files, "scratch": str(scratch),
         "manifests": result.get("manifests", []), "workspace_files": result.get("workspace_files", []),
     }
+    if result.get("source_manifest_ids"):
+        out["_source_manifest_ids"] = result["source_manifest_ids"]
+    if result.get("parent_artifact_ids"):
+        out["_parent_artifact_ids"] = result["parent_artifact_ids"]
+    if result.get("observations"):
+        out["_observations"] = result["observations"]
+    if result.get("sub_evidences"):
+        out["_sub_evidences"] = result["sub_evidences"]
     if status == "error":
         err = result.get("error") or {"type": "Error", "message": "unknown"}
         out["error"] = {"code": err.get("type", "Error"), "message": err.get("message", ""), "traceback": err.get("traceback", ""),

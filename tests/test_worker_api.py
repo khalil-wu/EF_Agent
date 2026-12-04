@@ -49,3 +49,54 @@ def test_known_ica_download_has_semantic_chinese_name_and_real_trial(tmp_path, m
     response = worker_app.get_artifact_file("art_abcdef")
     assert "ICA成分头皮分布_s02_试次1_版本abcdef.png" in unquote(response.headers["content-disposition"])
     assert response.path == str(path) and path.read_bytes() == b"image-payload"
+
+
+def test_tool_definitions_expose_declarative_execution_attributes_and_evidence_envelope():
+    from pathlib import Path
+
+    schema_path = Path(__file__).resolve().parents[1] / "contracts" / "tool.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    allowed_props = set(schema["properties"].keys())
+    required_props = set(schema["required"])
+    allowed_modes = set(schema["properties"]["execution_mode"]["enum"])
+    assert "readonly_parallel" in allowed_modes
+    assert {"streams_progress", "partial_result_on_error"} <= allowed_props
+
+    defs = {t["name"]: t for t in worker_app.tools()}
+    for t in defs.values():
+        assert required_props <= set(t.keys())
+        assert set(t.keys()) <= allowed_props
+        assert t["execution_mode"] in allowed_modes
+        if "streams_progress" in t:
+            assert isinstance(t["streams_progress"], bool)
+        if "partial_result_on_error" in t:
+            assert isinstance(t["partial_result_on_error"], bool)
+
+    expected_ro_par = {
+        "search_knowledge", "knowledge_graph", "read_document", "read_file",
+        "read_artifact", "list_files", "list_models", "device_lookup",
+    }
+    actual_ro_par = {name for name, t in defs.items() if t["execution_mode"] == "readonly_parallel"}
+    assert actual_ro_par == expected_ro_par
+
+    expected_streaming = {
+        "run_model", "recognize_emotion", "workspace_quality",
+        "analyze_signal", "run_python", "clean_artifacts",
+    }
+    actual_streaming = {name for name, t in defs.items() if t.get("streams_progress") is True}
+    assert actual_streaming == expected_streaming
+    assert {name for name, t in defs.items() if t.get("partial_result_on_error") is True} == {"run_python"}
+
+    ok_res = worker_app.call_tool("device_lookup", worker_app.ToolCall(args={"vendor": "OpenBCI", "n_channels": 8}))
+    assert ok_res["status"] == "ok"
+    ev_ok = ok_res["execution_evidence"]
+    assert ev_ok["tool"] == "device_lookup" and ev_ok["succeeded"] is True
+    assert set(ev_ok.keys()) == {"tool", "succeeded", "lineage", "coverage", "channels", "effective_params", "integrity"}
+
+    err_res = worker_app.call_tool("preprocess", worker_app.ToolCall(args={"source_id": "sig_missing123"}))
+    assert err_res.status_code == 400
+    err_body = json.loads(err_res.body)
+    ev_err = err_body["execution_evidence"]
+    assert ev_err["tool"] == "preprocess" and ev_err["succeeded"] is False
+    assert ev_err["lineage"]["input_manifest_ids"] == ["sig_missing123"]
+    assert ev_err["integrity"]["all_finite"] is True

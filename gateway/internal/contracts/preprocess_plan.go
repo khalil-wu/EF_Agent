@@ -14,12 +14,14 @@ const preprocessPlanSchemaBase = `{
  "properties":{
   "source_id":{"type":"string","description":"已登记的 sig_… 或 normalized_signal art_…"},
   "user_quote":{"type":"string","description":"原样摘录当前用户描述预处理要求的完整句段，不能引用自己的计划"},
-  "operations":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","enum":["pick_eeg","pick_channels","rereference","notch","bandpass","resample","remove_baseline","normalize"]},"description":"实际操作先后顺序，每种操作最多一次。滤波器几阶不是执行几次。复杂重复操作用科学脚本另行实现"},
+  "operations":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","enum":["crop","pick_eeg","pick_channels","rereference","notch","bandpass","resample","remove_baseline","normalize"]},"description":"实际操作先后顺序，每种操作最多一次。滤波器几阶不是执行几次。复杂重复操作用科学脚本另行实现"},
   "exact_operations":{"type":"boolean","description":"仅描述操作列表是否完整，不描述参数是否给全。用户说仅做这些/不增加其它处理时 true；参数或阶数可以自行选择仍可为 true。只有用户仅指定部分操作、允许新增操作时 false"},
   "user_operations":{"type":"array","items":{"type":"string"},"description":"exact_operations=false 时，列出用户明确要求的操作；不列你自主增加的操作"},
-  "user_fields":{"type":"array","items":{"type":"string","enum":["full_record","output_channels","select_channels","reference_method","reference_channel","notch_hz","notch_q","bandpass_low_hz","bandpass_high_hz","bandpass_kind","bandpass_iir_order","zero_phase","resample_hz","baseline_seconds","drop_baseline","normalize_method"]},"description":"必须列出用户原句明确给定的参数字段名，自主选择的参数不列；无明确参数时 []。这里只写字段名，不重复参数值"},
+  "user_fields":{"type":"array","items":{"type":"string","enum":["full_record","output_channels","crop_start_s","crop_end_s","select_channels","reference_method","reference_channel","notch_hz","notch_q","bandpass_low_hz","bandpass_high_hz","bandpass_kind","bandpass_iir_order","zero_phase","resample_hz","baseline_seconds","drop_baseline","normalize_method"]},"description":"必须列出用户原句明确给定的参数字段名，自主选择的参数不列；无明确参数时 []。这里只写字段名，不重复参数值"},
   "full_record":{"type":"boolean","description":"用户明确要求完整原记录时 true"},
   "output_channels":{"type":"array","items":{"type":"string"},"description":"仅用户明确要求最终输出通道与顺序时填写"},
+  "crop_start_s":{"type":"number","minimum":0,"description":"crop 纯时间截取起点（秒，不减均值）"},
+  "crop_end_s":{"type":"number","minimum":0,"description":"crop 纯时间截取终点（秒，不减均值）"},
   "select_channels":{"type":"array","items":{"type":"string"},"description":"pick_channels 选出的通道，保持用户指定顺序"},
   "reference_method":{"type":"string","enum":["car","channel"],"description":"用户明确要求的重参考；平均参考 car"},
   "reference_channel":{"type":"string"},
@@ -77,6 +79,8 @@ type preprocessingPlan struct {
 	UserFields       []string `json:"-"`
 	FullRecord       bool     `json:"full_record"`
 	OutputChannels   []string `json:"output_channels"`
+	CropStartS       *float64 `json:"crop_start_s"`
+	CropEndS         *float64 `json:"crop_end_s"`
 	SelectChannels   []string `json:"select_channels"`
 	ReferenceMethod  string   `json:"reference_method"`
 	ReferenceChannel string   `json:"reference_channel"`
@@ -212,8 +216,8 @@ func CompilePreprocessPlan(raw json.RawMessage) (json.RawMessage, error) {
 }
 
 func preprocessingOwner(field string) string {
-	for _, op := range []string{"pick_channels", "rereference", "notch", "bandpass", "resample", "remove_baseline", "normalize"} {
-		for _, key := range []string{"channels", "method", "channel", "freq", "q", "low", "high", "order", "phase", "target_hz", "seconds", "drop"} {
+	for _, op := range []string{"crop", "pick_channels", "rereference", "notch", "bandpass", "resample", "remove_baseline", "normalize"} {
+		for _, key := range []string{"start_s", "end_s", "channels", "method", "channel", "freq", "q", "low", "high", "order", "phase", "target_hz", "seconds", "drop"} {
 			if preprocessingField(op, key) == field && field != "" {
 				return op
 			}
@@ -239,6 +243,7 @@ func containsField(fields []string, name string) bool {
 
 func preprocessingField(op, key string) string {
 	fields := map[string]map[string]string{
+		"crop":            {"start_s": "crop_start_s", "end_s": "crop_end_s"},
 		"pick_channels":   {"channels": "select_channels"},
 		"rereference":     {"method": "reference_method", "channel": "reference_channel"},
 		"notch":           {"freq": "notch_hz", "q": "notch_q"},
@@ -253,6 +258,22 @@ func compilePreprocessingStep(op string, p preprocessingPlan) (map[string]any, m
 	step, constraint := map[string]any{"op": op}, map[string]any{"op": op}
 	set := func(key string, value any) { step[key], constraint[key] = value, value }
 	switch op {
+	case "crop":
+		if p.CropStartS == nil && p.CropEndS == nil {
+			return nil, nil, fmt.Errorf("crop 需要提供 crop_start_s 或 crop_end_s（单位：秒）")
+		}
+		if (p.CropStartS != nil && *p.CropStartS < 0) || (p.CropEndS != nil && *p.CropEndS < 0) {
+			return nil, nil, fmt.Errorf("crop 起止时间不能为负数")
+		}
+		if p.CropStartS != nil && p.CropEndS != nil && *p.CropEndS <= *p.CropStartS {
+			return nil, nil, fmt.Errorf("crop_end_s 必须大于 crop_start_s")
+		}
+		if p.CropStartS != nil {
+			set("start_s", *p.CropStartS)
+		}
+		if p.CropEndS != nil {
+			set("end_s", *p.CropEndS)
+		}
 	case "pick_eeg":
 	case "pick_channels":
 		if len(p.SelectChannels) == 0 {

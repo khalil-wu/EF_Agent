@@ -12,7 +12,9 @@
     "output_schema": { "type": "object", "description": "JSON Schema for the result; must include status, artifact_id(s), provenance" },
     "runtime": { "type": "string", "enum": ["python_worker", "gateway"] },
     "async": { "type": "boolean" },
-    "execution_mode": { "type": "string", "enum": ["parallel", "sequential"], "description": "sequential for tools that write to the same signal" },
+    "execution_mode": { "type": "string", "enum": ["parallel", "readonly_parallel", "sequential"], "description": "sequential for tools that mutate state; readonly_parallel for pure read-only queries" },
+    "streams_progress": { "type": "boolean", "description": "Whether execution emits streaming stage events over /tools/{name}/events" },
+    "partial_result_on_error": { "type": "boolean", "description": "Whether failed executions may still return partial artifacts/evidence to retain" },
     "permission_mode_min": { "type": "string", "enum": ["readonly", "write_normalized", "gpu"] },
     "estimated_cost": { "type": "string", "description": "expression over args, e.g. n_windows * n_channels" },
     "requires": {

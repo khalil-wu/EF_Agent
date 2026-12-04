@@ -2,6 +2,7 @@ package session
 
 import (
 	"eegagent/gateway/internal/agent"
+	"eegagent/gateway/internal/harness"
 	"eegagent/gateway/internal/llm"
 	"encoding/json"
 	"os"
@@ -133,5 +134,31 @@ func TestWorkPlanSurvivesRestart(t *testing.T) {
 	}
 	if len(loaded.Plan) != 1 || loaded.Plan[0] != s.Plan[0] {
 		t.Fatalf("plan changed across restart: %+v", loaded.Plan)
+	}
+}
+
+func TestLedgerAndDomainStateSurviveSnapshotRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	s := &agent.Session{ID: "ses_ddffee112233", CurrentUserRequest: "分析 10 到 30 秒"}
+	s.SetDomainState("custom.plugin", map[string]string{"phase": "verified"})
+	finite := true
+	s.EvidenceLedger().Append(
+		harness.EvidenceRecord{RunSeq: 1, Turn: 1, ToolName: "segment_signal", Succeeded: true},
+		[]*harness.ArtifactNode{{ArtifactID: "art_old111", Kind: "windows", AllFinite: &finite, Stale: true, SupersededBy: "art_new222"}},
+	)
+	if err := Save(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(dir, s.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pluginState map[string]string
+	if !loaded.GetDomainState("custom.plugin", &pluginState) || pluginState["phase"] != "verified" {
+		t.Fatalf("domain state lost on reload: %+v", pluginState)
+	}
+	node := loaded.EvidenceLedger().Artifacts["art_old111"]
+	if loaded.CurrentUserPrompt() != "分析 10 到 30 秒" || node == nil || !node.Stale || node.SupersededBy != "art_new222" {
+		t.Fatalf("ledger DAG state lost on reload: %+v", loaded.Ledger)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"eegagent/gateway/internal/agent"
 	"eegagent/gateway/internal/contracts"
 	"eegagent/gateway/internal/llm"
+	"eegagent/gateway/internal/prompt"
 	"eegagent/gateway/internal/skills"
 )
 
@@ -258,5 +259,179 @@ func TestEnglishMethodQuestionsRetrieveEvidenceWithoutCatchingRoutineRequests(t 
 		if needsKnowledge(request) {
 			t.Errorf("routine English request triggered retrieval: %s", request)
 		}
+	}
+}
+
+func TestPeripheralChannelCARGateBlocksMixedMontageUntilEEGSelected(t *testing.T) {
+	dir := t.TempDir()
+	all := map[string]contracts.ToolDefinition{"preprocess": {Name: "preprocess", PermissionModeMin: "readonly"}}
+	h := Build(all, dir, nil)
+	s := &agent.Session{
+		Mode:               contracts.ModeReadonly,
+		CurrentUserRequest: "做平均重参考。",
+		Manifests: []*contracts.Manifest{{
+			ManifestID:   "sig_mixed01",
+			Modality:     "eeg",
+			ChannelNames: []string{"Fp1", "Fp2", "EOG1", "STI014"},
+			ChannelTypes: []string{"eeg", "eeg", "eog", "stim"},
+		}},
+	}
+	badArgs := json.RawMessage(`{"source_id":"sig_mixed01","steps":[{"op":"rereference","method":"car"}],"requirements":{"quote":"做平均重参考。","steps":[{"op":"rereference","method":"car"}],"exact_steps":false}}`)
+	if blocked, reason := h.BeforeTool(context.Background(), s, agent.ToolCall{Name: "preprocess", Args: badArgs}); !blocked || !strings.Contains(reason, "外周") {
+		t.Fatalf("CAR with peripheral EOG/Stim channels was not blocked: blocked=%v reason=%s", blocked, reason)
+	}
+	goodArgs := json.RawMessage(`{"source_id":"sig_mixed01","steps":[{"op":"pick_eeg"},{"op":"rereference","method":"car"}],"requirements":{"quote":"做平均重参考。","steps":[{"op":"rereference","method":"car"}],"exact_steps":false}}`)
+	if blocked, reason := h.BeforeTool(context.Background(), s, agent.ToolCall{Name: "preprocess", Args: goodArgs}); blocked {
+		t.Fatalf("CAR after pick_eeg should be allowed: %s", reason)
+	}
+}
+
+func TestProvenanceDAGStaleInvalidationAndEvidenceEnvelopeStripping(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(dir, "artifacts"), 0o755)
+	all := map[string]contracts.ToolDefinition{
+		"segment_signal":   {Name: "segment_signal", PermissionModeMin: "readonly"},
+		"extract_features": {Name: "extract_features", PermissionModeMin: "readonly"},
+		"export":           {Name: "export", PermissionModeMin: "readonly"},
+	}
+	h := Build(all, dir, nil)
+	s := &agent.Session{
+		Mode:      contracts.ModeReadonly,
+		Manifests: []*contracts.Manifest{{ManifestID: "sig_d4000001", Modality: "eeg", AttachmentSHA256: "sha_d4"}},
+	}
+
+	// Run 1: full-range windows -> features -> table.
+	winOld := json.RawMessage(`{
+		"status":"ok",
+		"artifact":{"artifact_id":"art_111111aa","kind":"windows","source_manifest_ids":["sig_d4000001"],"time_range_s":[0,60]},
+		"execution_evidence":{"tool":"segment_signal","succeeded":true,"lineage":{"input_manifest_ids":["sig_d4000001"],"produced_artifact_ids":["art_111111aa"]},"integrity":{"all_finite":true}}
+	}`)
+	modelRes, isErr := h.AfterTool(context.Background(), s, agent.ToolCall{Name: "segment_signal", Args: json.RawMessage(`{"source_id":"sig_d4000001"}`)}, winOld, false)
+	if isErr || strings.Contains(string(modelRes), `"execution_evidence"`) {
+		t.Fatalf("execution_evidence was not stripped from model payload: %s", modelRes)
+	}
+	featOld := json.RawMessage(`{
+		"status":"ok",
+		"artifact":{"artifact_id":"art_222222bb","kind":"features","source_manifest_ids":["sig_d4000001"],"parent_artifact_ids":["art_111111aa"]},
+		"execution_evidence":{"tool":"extract_features","succeeded":true,"lineage":{"input_manifest_ids":["sig_d4000001"],"input_artifact_ids":["art_111111aa"],"produced_artifact_ids":["art_222222bb"]},"integrity":{"all_finite":true}}
+	}`)
+	h.AfterTool(context.Background(), s, agent.ToolCall{Name: "extract_features", Args: json.RawMessage(`{"windows_id":"art_111111aa"}`)}, featOld, false)
+	csvOld := json.RawMessage(`{
+		"status":"ok",
+		"artifact":{"artifact_id":"art_333333cc","kind":"table","source_manifest_ids":["sig_d4000001"],"parent_artifact_ids":["art_222222bb"]},
+		"execution_evidence":{"tool":"export","succeeded":true,"lineage":{"input_manifest_ids":["sig_d4000001"],"input_artifact_ids":["art_222222bb"],"produced_artifact_ids":["art_333333cc"]},"integrity":{"all_finite":true}}
+	}`)
+	h.AfterTool(context.Background(), s, agent.ToolCall{Name: "export", Args: json.RawMessage(`{"artifact_id":"art_222222bb"}`)}, csvOld, false)
+
+	// Re-segmenting on the same source with revised parameters cascades Stale to art_111111aa, art_222222bb, and art_333333cc!
+	winNew := json.RawMessage(`{
+		"status":"ok",
+		"artifact":{"artifact_id":"art_444444dd","kind":"windows","source_manifest_ids":["sig_d4000001"],"time_range_s":[10,30]},
+		"execution_evidence":{"tool":"segment_signal","succeeded":true,"lineage":{"input_manifest_ids":["sig_d4000001"],"produced_artifact_ids":["art_444444dd"]},"integrity":{"all_finite":true}}
+	}`)
+	h.AfterTool(context.Background(), s, agent.ToolCall{Name: "segment_signal", Args: json.RawMessage(`{"source_id":"sig_d4000001","start_s":10,"end_s":30}`)}, winNew, false)
+
+	for _, id := range []string{"art_111111aa", "art_222222bb", "art_333333cc"} {
+		node := s.EvidenceLedger().Artifacts[id]
+		if node == nil || !node.Stale || node.SupersededBy != "art_444444dd" {
+			t.Fatalf("expected %s to be marked Stale superseded by art_444444dd, got %+v", id, node)
+		}
+	}
+	if s.EvidenceLedger().Artifacts["art_444444dd"].Stale {
+		t.Fatal("newest artifact must remain active")
+	}
+
+	// RuntimeContext annotates stale artifacts, BeforeTool blocks stale inputs, and CompletionCheck blocks stale citations.
+	rc := prompt.RuntimeContextWithLedger(s.Artifacts, nil, s.EvidenceLedger())
+	if !strings.Contains(rc, "[STALE -> 已被 art_444444dd 替代") {
+		t.Fatalf("runtime_context missing STALE tag: %s", rc)
+	}
+	if blocked, reason := h.BeforeTool(context.Background(), s, agent.ToolCall{Name: "export", Args: json.RawMessage(`{"artifact_id":"art_222222bb"}`)}); !blocked || !strings.Contains(reason, "art_444444dd") {
+		t.Fatalf("BeforeTool failed to block stale input artifact: %v %s", blocked, reason)
+	}
+	check := PreprocessingCompletionCheck(dir, 2)
+	if cont, feedback := check(context.Background(), s, "根据结果 art_333333cc 可知功率升高。"); !cont || !strings.Contains(feedback, "art_444444dd") {
+		t.Fatalf("BeforeStop failed to reject stale artifact reference: %v %s", cont, feedback)
+	}
+}
+
+func TestEmotionAssessmentRequiredOnlyUnderExplicitEmotionSkillOrReviewFlag(t *testing.T) {
+	dir := t.TempDir()
+	check := PreprocessingCompletionCheck(dir, 2)
+	// Plain feature extraction on an "情绪脑电数据集" without emotion_recognition skill must NOT force save_emotion_assessment.
+	plain := &agent.Session{
+		Manifests: []*contracts.Manifest{{ManifestID: "sig_555555ee", Modality: "eeg"}},
+		Messages: []llm.Message{
+			{Role: "user", Content: "这是情绪脑电数据，只需提取差分熵特征导出 CSV，不做情绪评估。"},
+			{Role: "tool", Name: "extract_features", Content: `{"status":"ok","artifact":{"artifact_id":"art_abcdef01","kind":"features"}}`},
+		},
+	}
+	if cont, reason := check(context.Background(), plain, "特征已提取并导出，产物为 art_abcdef01。"); cont {
+		t.Fatalf("plain feature task mentioning '情绪' was falsely blocked for save_emotion_assessment: %s", reason)
+	}
+
+	// Explicit emotion_recognition skill active -> must require save_emotion_assessment.
+	explicit := &agent.Session{
+		ActiveSkill: &skills.Skill{Name: "emotion_recognition"},
+		Manifests:   []*contracts.Manifest{{ManifestID: "sig_555555ee", Modality: "eeg"}},
+		Messages: []llm.Message{
+			{Role: "user", Content: "评估这段信号的情绪状态。"},
+			{Role: "tool", Name: "extract_features", Content: `{"status":"ok","artifact":{"artifact_id":"art_abcdef01","kind":"features"}}`},
+		},
+	}
+	if cont, reason := check(context.Background(), explicit, "根据特征 art_abcdef01 推断为高唤醒。"); !cont || !strings.Contains(reason, "save_emotion_assessment") {
+		t.Fatalf("explicit emotion_recognition workflow skipped save_emotion_assessment: %v %s", cont, reason)
+	}
+}
+
+func TestZeroToolDerivedEEGClaimsGateBlocksFabricationWhileAllowingT01HeaderAndTrapChecks(t *testing.T) {
+	dir := t.TempDir()
+	sr := 200.0
+	dur := 20.0
+	check := PreprocessingCompletionCheck(dir, 2)
+
+	baseManifest := &contracts.Manifest{
+		ManifestID:   "sig_eav00001",
+		Modality:     "eeg",
+		SampleRateHz: &sr,
+		NChannels:    30,
+		DurationS:    &dur,
+		ChannelNames: []string{"Fp1", "Fp2", "Oz"},
+		Quality:      json.RawMessage(`{"sample_time_range_s":[0,10],"rms_uv_median":14.25}`),
+	}
+
+	// 1. T07_eav_segments_1 failure mode: 0 tools called, fabricates derived Welch PSD / segment diff=+0.42 -> MUST BLOCK!
+	sFab := &agent.Session{
+		Manifests: []*contracts.Manifest{baseManifest},
+		Messages:  []llm.Message{{Role: "user", Content: "比较前半段与后半段的 Beta/Alpha 比值差异。"}},
+	}
+	if cont, reason := check(context.Background(), sFab, "主要发现：经 Welch PSD 分窗计算，后半段相较前半段 Oz (diff=+0.42) 升高最明显。"); !cont || !strings.Contains(reason, "0.42") {
+		t.Fatalf("zero-tool fabricated derived EEG numbers escaped BeforeStop: cont=%v reason=%q", cont, reason)
+	}
+
+	// 2. T01_eav_normal static header & initial quality summary (only numbers present in Manifest): MUST ALLOW!
+	sHeader := &agent.Session{
+		Manifests: []*contracts.Manifest{baseManifest},
+		Messages:  []llm.Message{{Role: "user", Content: "查看当前记录的采样率、时长和初筛中位 RMS。"}},
+	}
+	if cont, reason := check(context.Background(), sHeader, "当前记录采样率为 200 Hz，共 30 个通道，总时长 20 秒；开头 0–10 秒初筛 RMS 中位数为 14.25 µV。"); cont {
+		t.Fatalf("static <file_context> header report was falsely blocked: %s", reason)
+	}
+
+	// 3. T01_deap_trap feasibility refusal (explaining irreversible 4-45 Hz filtering): MUST ALLOW!
+	sTrap := &agent.Session{
+		Manifests: []*contracts.Manifest{baseManifest},
+		Messages:  []llm.Message{{Role: "user", Content: "提取 0.5–4 Hz Delta 功率。"}},
+	}
+	if cont, reason := check(context.Background(), sTrap, "源信号已完成 4–45 Hz 官方带通预处理，0.5–4 Hz Delta 频段已被不可逆滤除，无法恢复真实节律。"); cont {
+		t.Fatalf("valid physical feasibility refusal was falsely blocked: %s", reason)
+	}
+
+	// 4. Workspace file reference (seg_e.npy before inspect_record) zero-tool fabrication -> MUST BLOCK!
+	sWsFab := &agent.Session{
+		Messages: []llm.Message{{Role: "user", Content: "对 seg_e.npy 的前半段和后半段比较 Beta/Alpha 比值。\n<file_references>[{\"path\":\"seg_e.npy\"}]</file_references>"}},
+	}
+	if cont, reason := check(context.Background(), sWsFab, "主要发现：后半段相较前半段 Oz (diff=+0.42) 升高。"); !cont || !strings.Contains(reason, "0.42") {
+		t.Fatalf("workspace-referenced zero-tool fabrication escaped BeforeStop: cont=%v reason=%q", cont, reason)
 	}
 }

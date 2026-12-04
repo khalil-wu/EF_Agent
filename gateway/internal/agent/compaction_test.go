@@ -9,8 +9,11 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"eegagent/gateway/internal/harness"
 	"eegagent/gateway/internal/llm"
 )
+
+type harnessEvidenceAlias = harness.EvidenceRecord
 
 func TestFullRequestBudgetIncludesDynamicContextAndTools(t *testing.T) {
 	s := &Session{Summaries: []string{"已有摘要"}}
@@ -152,4 +155,49 @@ func TestSerializeTruncatesLongToolResultsWithoutBreakingUTF8(t *testing.T) {
 	if !utf8.ValidString(out) {
 		t.Fatal("truncated tool result is not valid UTF-8")
 	}
+}
+
+func TestMicrocompactFirstSkipsLLMSummaryWhenBelow85PercentBudget(t *testing.T) {
+	llmCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls++
+		w.WriteHeader(500)
+	}))
+	defer srv.Close()
+
+	s := &Session{}
+	s.SetDomainState("eeg.preprocess", map[string]any{"preserved": true})
+	s.EvidenceLedger().Append(
+		harnessRecordForTest("inspect_record"),
+		nil,
+	)
+	var tc llm.ToolCall
+	tc.ID, tc.Function.Name, tc.Function.Arguments = "c_big", "read_artifact", "{}"
+	s.Messages = []llm.Message{
+		{Role: "user", Content: "查看特征"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{tc}},
+		{Role: "tool", ToolCallID: "c_big", Name: "read_artifact", Content: strings.Repeat("数值行 ", 2400)},
+		{Role: "assistant", Content: "已读取第一页。"},
+		{Role: "user", Content: "继续"},
+		{Role: "assistant", Content: "好的。"},
+	}
+	comp := DefaultCompactor(llm.New(srv.URL, "", "fake"), 2000, 2, func(cur *Session) int {
+		return EstimateTokens(cur.Messages)
+	})
+	if err := comp(context.Background(), s, func(Event) {}); err != nil {
+		t.Fatalf("microcompact-first should succeed without calling failing LLM: %v", err)
+	}
+	if llmCalls != 0 || len(s.Summaries) != 0 {
+		t.Fatalf("expected 0 LLM summary calls, got %d", llmCalls)
+	}
+	if !strings.Contains(s.Messages[2].Content, "microcompacted") || len(s.EvidenceLedger().Records) != 1 {
+		t.Fatalf("tool output not microcompacted or ledger lost: %+v", s.Messages[2].Content)
+	}
+}
+
+func harnessRecordForTest(tool string) (rec harnessEvidenceAlias) {
+	rec.RunSeq = 1
+	rec.ToolName = tool
+	rec.Succeeded = true
+	return rec
 }

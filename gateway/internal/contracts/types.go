@@ -100,17 +100,19 @@ type ToolRequires struct {
 
 // ToolDefinition mirrors tool.schema.json. Served by the worker at GET /tools.
 type ToolDefinition struct {
-	Name              string          `json:"name"`
-	Version           string          `json:"version"`
-	Description       string          `json:"description"`
-	InputSchema       json.RawMessage `json:"input_schema"`
-	OutputSchema      json.RawMessage `json:"output_schema"`
-	Runtime           string          `json:"runtime"`
-	Async             bool            `json:"async"`
-	ExecutionMode     string          `json:"execution_mode,omitempty"`
-	PermissionModeMin string          `json:"permission_mode_min"`
-	EstimatedCost     string          `json:"estimated_cost,omitempty"`
-	Requires          *ToolRequires   `json:"requires,omitempty"`
+	Name                 string          `json:"name"`
+	Version              string          `json:"version"`
+	Description          string          `json:"description"`
+	InputSchema          json.RawMessage `json:"input_schema"`
+	OutputSchema         json.RawMessage `json:"output_schema"`
+	Runtime              string          `json:"runtime"`
+	Async                bool            `json:"async"`
+	StreamsProgress      bool            `json:"streams_progress,omitempty"`
+	PartialResultOnError bool            `json:"partial_result_on_error,omitempty"`
+	ExecutionMode        string          `json:"execution_mode,omitempty"`
+	PermissionModeMin    string          `json:"permission_mode_min"`
+	EstimatedCost        string          `json:"estimated_cost,omitempty"`
+	Requires             *ToolRequires   `json:"requires,omitempty"`
 }
 
 // PermissionMode is the composer mode; ordered readonly < write_normalized < gpu.

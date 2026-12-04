@@ -82,6 +82,8 @@ class EEGApi:
         self._call_count = 0
         self._manifests: set[str] = set()
         self._parents: set[str] = set()
+        self._observations: list[dict] = []
+        self._sub_evidences: list[dict] = []
         self._n = 0
 
     def call(self, tool_name: str, **arguments) -> dict:
@@ -106,6 +108,8 @@ class EEGApi:
         if result.get("status") == "error":
             error = result["error"]
             raise RuntimeError(f"{tool_name}: {error['message']}")
+        if result.get("execution_evidence"):
+            self._sub_evidences.append(result["execution_evidence"])
         for manifest in ([result["manifest"]] if result.get("manifest") else []) + result.get("manifests", []):
             identifier = manifest["manifest_id"]
             self.manifests[identifier] = manifest
@@ -151,10 +155,22 @@ class EEGApi:
 
     def load_signal(self, source_id: str):
         """(data [C, N], sample_rate_hz, channel_names). Check signal_steps for physical units or normalization."""
+        from eegagent.worker.signals import resolve_channel_types, signal_metadata
         data, sr, names, _prov, src = resolve_signal(source_id)
+        types = resolve_channel_types(source_id, names)
+        geom = signal_metadata(source_id)
+        segs = geom.get("segments") or []
+        orig_tr = [float(segs[0]["original_start_s"]), float(segs[-1].get("original_end_s", segs[-1]["original_start_s"] + (segs[-1]["end_sample"] - segs[-1]["start_sample"]) / sr))] if segs and sr else None
         self._manifests.update(src)
         if source_id.startswith("art_"):
             self._parents.add(source_id)
+        self._observations.append({
+            "source_id": source_id, "sample_rate_hz": float(sr),
+            "channel_names": list(names), "channel_types": list(types),
+            "duration_s": round(float(data.shape[1] / sr), 4) if sr else None,
+            "time_range_s": orig_tr,
+            "steps": list(_prov),
+        })
         return data, sr, names
 
     def signal_steps(self, source_id: str) -> list[str]:
@@ -163,10 +179,24 @@ class EEGApi:
 
     def load_windows(self, windows_id: str):
         """(windows: list of {index,start_s,end_s,start_sample,end_sample}, data, sr, names)"""
+        from eegagent.worker.signals import resolve_channel_types
         rec, payload, data, sr, names, _prov, src = _load_windows(windows_id)
+        types = resolve_channel_types(payload["source"], names)
         self._manifests.update(src)
         self._parents.add(windows_id)
-        return payload["windows"], data, sr, names
+        wins = payload.get("windows", [])
+        fw = (wins[0].get("original_time_range_s") or [wins[0]["start_s"], wins[0]["end_s"]]) if wins else None
+        lw = (wins[-1].get("original_time_range_s") or [wins[-1]["start_s"], wins[-1]["end_s"]]) if wins else None
+        self._observations.append({
+            "source_id": windows_id, "sample_rate_hz": float(sr),
+            "channel_names": list(names), "channel_types": list(types),
+            "time_range_s": [fw[0], lw[1]] if (fw and lw) else rec.get("time_range_s"),
+            "n_windows": len(wins),
+            "first_window_s": fw,
+            "last_window_s": lw,
+            "steps": list(_prov),
+        })
+        return wins, data, sr, names
 
     def load_features(self, features_id: str) -> dict:
         """{'arrays': {name: ndarray}, 'summary': dict, 'windows': list, 'channel_names': list, 'bands': dict}"""
@@ -182,7 +212,20 @@ class EEGApi:
         self._manifests.update(rec.get("source_manifest_ids", []))
         self._parents.add(features_id)
         s = rec.get("summary", {})
-        return {"arrays": arrays, "summary": s, "windows": wins, "channel_names": s.get("channel_names", []), "bands": s.get("bands", {})}
+        ch_names = list(s.get("channel_names", []))
+        fw = (wins[0].get("original_time_range_s") or [wins[0]["start_s"], wins[0]["end_s"]]) if wins else s.get("first_window_s")
+        lw = (wins[-1].get("original_time_range_s") or [wins[-1]["start_s"], wins[-1]["end_s"]]) if wins else s.get("last_window_s")
+        self._observations.append({
+            "source_id": features_id,
+            "sample_rate_hz": (rec.get("signal") or {}).get("sample_rate_hz"),
+            "channel_names": ch_names, "channel_types": ["eeg"] * len(ch_names),
+            "time_range_s": [fw[0], lw[1]] if (fw and lw) else rec.get("time_range_s"),
+            "n_windows": len(wins) if wins else s.get("n_windows"),
+            "first_window_s": fw,
+            "last_window_s": lw,
+            "steps": list((rec.get("provenance") or {}).get("steps", [])),
+        })
+        return {"arrays": arrays, "summary": s, "windows": wins, "channel_names": ch_names, "bands": s.get("bands", {})}
 
     def artifact(self, artifact_id: str) -> dict:
         rec = store.load_artifact(artifact_id)
@@ -207,23 +250,38 @@ class EEGApi:
         10-20 names (montage=None to skip), recording events and discontinuity annotations.
         Epoched signals remain discontinuous; use eeg.to_epochs to reconstruct their native event-relative axes."""
         from eegagent.worker.mne_bridge import source_raw
+        from eegagent.worker.signals import resolve_channel_types
 
         raw, _positioned = source_raw(source_id, montage=montage, with_events=events)
         _data, _sr, _names, _prov, src = resolve_signal(source_id)
         self._manifests.update(src)
         if source_id.startswith("art_"):
             self._parents.add(source_id)
+        self._observations.append({
+            "source_id": source_id, "sample_rate_hz": float(_sr),
+            "channel_names": list(_names), "channel_types": resolve_channel_types(source_id, _names),
+            "duration_s": round(float(_data.shape[1] / _sr), 4) if _sr else None,
+            "steps": list(_prov),
+        })
         raw.info["description"] = f"eegagent_source={source_id}"
         return raw
 
     def to_epochs(self, source_id: str, montage: str | None = "auto"):
         """MNE EpochsArray (V) with the original epoch tmin, condition labels and epoch identities."""
         from eegagent.worker.mne_bridge import source_epochs
+        from eegagent.worker.signals import resolve_channel_types
 
         epochs = source_epochs(source_id, montage=montage)
-        self._manifests.update(resolve_signal(source_id)[4])
+        _data, _sr, _names, _prov, src = resolve_signal(source_id)
+        self._manifests.update(src)
         if source_id.startswith("art_"):
             self._parents.add(source_id)
+        self._observations.append({
+            "source_id": source_id, "sample_rate_hz": float(_sr),
+            "channel_names": list(_names), "channel_types": resolve_channel_types(source_id, _names),
+            "duration_s": round(float(_data.shape[1] / _sr), 4) if _sr else None,
+            "steps": list(_prov),
+        })
         return epochs
 
     def save_raw(self, raw, summary: dict | None = None, *, steps: list[str] | None = None, name: str | None = None,
@@ -289,14 +347,25 @@ class EEGApi:
 
     # ------------------------------------------------------------ saving
 
+    _ARTIFACT_KIND_ALIASES = {
+        "json": "report",
+        "result": "report",
+        "summary": "report",
+        "metrics": "report",
+        "csv": "table",
+        "dataframe": "table",
+    }
+
     def save_artifact(self, kind: str, data: Any, summary: dict | None = None, *, name: str | None = None,
                       parents: list[str] | None = None, manifests: list[str] | None = None,
                       time_range_s: list[float] | None = None, params: dict | None = None,
                       title: str | None = None, description: str | None = None) -> str:
         """Persist data as a citable artifact. data: Figure → png/svg/pdf; str → md; bytes → bin; ndarray or
         dict of ndarrays → npz; pandas DataFrame or list of dicts → csv; other dict/list → json."""
+        raw_kind = str(kind).strip().lower() if isinstance(kind, str) else str(kind)
+        kind = self._ARTIFACT_KIND_ALIASES.get(raw_kind, raw_kind)
         if kind not in ARTIFACT_KINDS:
-            raise ValueError(f"kind must be one of {sorted(ARTIFACT_KINDS)}")
+            raise ValueError(f"kind={raw_kind!r} must be one of {sorted(ARTIFACT_KINDS)} (or alias json/result/summary/metrics -> report, csv/dataframe -> table)")
         art_id = self._artifact_id(kind, name, parents=parents, manifests=manifests)
         ext, media, writer = self._encoder(data)
         path = store.artifact_payload_path(art_id, ext)
@@ -317,7 +386,7 @@ class EEGApi:
                 metadata.setdefault("caption", caption)
             axes_labels = list(dict.fromkeys(label for ax in data.axes for label in (ax.get_xlabel(), ax.get_ylabel()) if label))
             metadata.setdefault("description", metadata.get("caption") or "；".join(axes_labels[:3]))
-        elif ext in ("csv", "npz"):
+        elif ext in ("csv", "tsv", "json", "npy", "npz"):
             from eegagent.worker.sandbox import inspect_payload_file
             inspection = inspect_payload_file(path)
             if inspection is not None:

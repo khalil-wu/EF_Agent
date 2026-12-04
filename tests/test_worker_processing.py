@@ -377,7 +377,7 @@ def test_default_feature_requests_keep_their_documented_settings_and_identity(ma
 
 @pytest.mark.parametrize("arguments, message", [
     ({"welch": {"segment_s": 5}}, "超过分析窗口长度"),
-    ({"welch": {"nperseg": 128}}, "不支持参数"),
+    ({"welch": {"nfft": 512}}, "不支持参数"),
     ({"welch": {"window": "kaiser"}}, "welch.window"),
     ({"custom_bands": {"alpha": [12, 8]}}, "范围无效"),
     ({"custom_bands": {"α": [8, 12]}}, "频带名"),
@@ -484,3 +484,136 @@ def test_emotion_prediction_artifact_pages_keep_full_window_rows(storage):
     assert page["part"] == "predictions" and page["start"] == 20 and page["total"] == 45
     assert page["rows"] == predictions[20:40]
     assert read_artifact(artifact_id, part="predictions", start=40, limit=20)["rows"] == predictions[40:]
+
+
+def test_preprocess_crop_and_single_sided_filters_preserve_dc_and_time_offset(storage):
+    from eegagent.worker.signals import resolve_signal
+    from eegagent.worker.tools import run_tool
+
+    sr = 100.0
+    t = np.arange(int(10 * sr)) / sr
+    sig = 25.0 + 3.0 * np.sin(2 * np.pi * 10 * t)
+    path = storage / "uploads" / "crop_dc.npz"
+    np.savez(path, data=np.vstack([sig, sig * 0.5]), fs=sr, unit="uV", ch_names=["Fp1", "O1"])
+    manifest = inspect_record(str(path))
+
+    cropped_res = run_tool("preprocess", {
+        "source_id": manifest["manifest_id"],
+        "steps": [{"op": "crop", "start_s": 2.0, "end_s": 6.0}],
+    })
+    art = cropped_res["artifact"]
+    loaded, out_sr, out_names, _, _ = resolve_signal(art["artifact_id"])
+    assert out_sr == sr and out_names == ["Fp1", "O1"]
+    assert loaded.shape == (2, 400)
+    assert float(loaded[0].mean()) == pytest.approx(25.0, abs=0.05)
+    assert art["signal"]["time_offset_s"] == pytest.approx(2.0)
+    assert art["summary"]["saved_signal_checks"]["finite"] is True
+    assert cropped_res["execution_evidence"]["coverage"]["scope"] == "selected_range"
+    assert cropped_res["execution_evidence"]["coverage"]["observed_time_range_s"] == [2.0, 6.0]
+
+    hp_lp = preprocess(art["artifact_id"], [{"op": "highpass", "low_hz": 1.0}, {"op": "lowpass", "high_hz": 30.0}])
+    steps = hp_lp["artifact"]["provenance"]["steps"]
+    assert "highpass_1" in steps and "lowpass_30" in steps
+
+
+def test_extract_features_channels_subset_channel_means_and_connectivity_pairs(storage):
+    from eegagent.worker.tools import run_tool
+
+    sr = 128.0
+    t = np.arange(int(12 * sr)) / sr
+    fp1 = 10.0 * np.sin(2 * np.pi * 10 * t) + 2.0 * np.sin(2 * np.pi * 20 * t)
+    fp2 = 9.0 * np.sin(2 * np.pi * 10 * t) - 2.0 * np.sin(2 * np.pi * 20 * t)
+    o1 = 15.0 * np.sin(2 * np.pi * 10 * t)
+    flat = np.zeros_like(t)
+    path = storage / "uploads" / "subset_conn.npz"
+    np.savez(path, data=np.vstack([fp1, fp2, o1, flat]), fs=sr, unit="uV", ch_names=["Fp1", "Fp2", "O1", "Cz"])
+    manifest = inspect_record(str(path))
+
+    win_res = run_tool("segment_signal", {"source_id": manifest["manifest_id"], "window_s": 4.0, "stride_s": 4.0})
+    assert win_res["summary"]["first_window_s"] == [0.0, 4.0]
+    assert win_res["summary"]["last_window_s"] == [8.0, 12.0]
+    assert win_res["summary"]["actual_covered_s"] == [0.0, 12.0]
+    assert win_res["execution_evidence"]["coverage"]["scope"] == "full_record"
+    win_id = win_res["artifact"]["artifact_id"]
+
+    sub_res = run_tool("extract_features", {
+        "windows_id": win_id,
+        "features": ["bandpower", "de", "rms", "line_length", "zero_crossing_rate"],
+        "channels": ["Fp1", "O1"],
+        "de_log_base": "e",
+    })
+    sub_sum = sub_res["summary"]
+    assert sub_sum["channel_names"] == ["Fp1", "O1"] and sub_sum["n_channels"] == 2
+    assert sub_sum["de_unit"] == "nat"
+    assert set(sub_sum["channel_means"]["bandpower"].keys()) == {"Fp1", "O1"}
+    assert set(sub_sum["channel_means"]["de"].keys()) == {"Fp1", "O1"}
+    assert sub_sum["mean_rms"] > 0 and sub_sum["mean_line_length"] > 0 and sub_sum["mean_zero_crossing_rate"] > 0
+    assert sub_res["execution_evidence"]["channels"]["channel_names"] == ["Fp1", "O1"]
+
+    conn_res = extract_features(win_id, ["connectivity"])["summary"]
+    assert conn_res["n_channel_pairs"] == 6
+    assert conn_res["mean_connectivity"] is not None
+    assert "Cz" in conn_res["flat_channels_in_corr"]
+    assert len(conn_res["top_connectivity_pairs"]) == 3
+    assert conn_res["top_connectivity_pairs"][0]["pair"] == ["Fp1", "O1"]
+    assert conn_res["top_connectivity_pairs"][0]["r"] > 0.9
+
+    # When C > 8, channel_means must NOT be flattened into summary; channel_means_note directs to eeg.load_features
+    ch10_names = ["Fp1", "Fp2", "F3", "F4", "C3", "C4", "P3", "P4", "O1", "O2"]
+    path10 = storage / "uploads" / "ten_ch.npz"
+    np.savez(path10, data=np.tile(fp1, (10, 1)), fs=sr, unit="uV", ch_names=ch10_names)
+    m10 = inspect_record(str(path10))
+    w10 = segment_signal(m10["manifest_id"], 4.0, 4.0)["artifact"]["artifact_id"]
+    sum10 = extract_features(w10, ["bandpower", "de"])["summary"]
+    assert sum10["n_channels"] == 10
+    assert "channel_means" not in sum10
+    assert "eeg.load_features" in sum10["channel_means_note"]
+
+    # Parameter tolerance: bands="custom_bands"/"custom" when custom_bands is given; welch nperseg/noverlap auto-converted
+    tol_a = run_tool("extract_features", {
+        "windows_id": w10,
+        "features": ["bandpower"],
+        "bands": "custom_bands",
+        "custom_bands": {"alpha": [8, 13], "beta": [13, 30]},
+        "welch": {"nperseg": 128, "noverlap": 64, "window": "hann"},
+    })
+    tol_b = run_tool("extract_features", {
+        "windows_id": w10,
+        "features": ["bandpower"],
+        "bands": "standard",
+        "custom_bands": {"alpha": [8, 13], "beta": [13, 30]},
+        "welch": {"segment_s": 1.0, "overlap": 0.5, "window": "hann"},
+    })
+    assert tol_a["artifact"]["artifact_id"] == tol_b["artifact"]["artifact_id"]
+    wset = tol_a["summary"]["measurement_settings"]["welch"]
+    assert wset["nperseg"] == 128 and wset["noverlap"] == 64 and wset["window"] == "hann"
+
+
+def test_export_signal_npy_nat_de_unit_and_edf_nan_guard(storage):
+    from eegagent.worker.outputs import _write_edf
+    from eegagent.worker.signals import resolve_signal
+
+    sr = 128.0
+    t = np.arange(int(4 * sr)) / sr
+    data = np.vstack([5.0 * np.sin(2 * np.pi * 10 * t), 3.0 * np.cos(2 * np.pi * 10 * t)])
+    path = storage / "uploads" / "export_checks.npz"
+    np.savez(path, data=data, fs=sr, unit="uV", ch_names=["F3", "F4"])
+    manifest = inspect_record(str(path))
+
+    npy_exp = export("signal_npy", manifest["manifest_id"])
+    loaded = np.load(npy_exp["artifact"]["uri"], allow_pickle=False)
+    assert loaded.shape == data.shape and np.isfinite(loaded).all()
+    resolved, r_sr, r_names, _, _ = resolve_signal(npy_exp["artifact"]["artifact_id"])
+    assert r_sr == sr and r_names == ["F3", "F4"] and resolved.shape == data.shape
+
+    win_id = segment_signal(manifest["manifest_id"], 2.0)["artifact"]["artifact_id"]
+    feat_nat = extract_features(win_id, ["de"], de_log_base="e")["artifact"]["artifact_id"]
+    csv_exp = export("csv", feat_nat)
+    csv_text = Path(csv_exp["artifact"]["uri"]).read_text(encoding="utf-8-sig")
+    assert ",nat," in csv_text or csv_text.strip().endswith(",nat")
+    assert ",bit," not in csv_text
+
+    bad = data.copy()
+    bad[0, 10] = np.nan
+    with pytest.raises(ValueError, match="NaN|Inf"):
+        _write_edf(storage / "uploads" / "should_fail.edf", bad, sr, ["F3", "F4"], "uV")

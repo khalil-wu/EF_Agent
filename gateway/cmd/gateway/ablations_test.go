@@ -22,6 +22,14 @@ func TestAblationsCanonicalControlsAndAliases(t *testing.T) {
 	if _, err := parseAblations("focused_tools"); err != nil {
 		t.Fatal(err)
 	}
+	egsh, err := parseAblations("no_preflight_contract,no_evidence_ledger,no_dag_invalidation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEGSH := []string{"no_dag_invalidation", "no_evidence_ledger", "no_preflight_contract"}
+	if got := ablationNames(egsh); !reflect.DeepEqual(got, wantEGSH) {
+		t.Fatalf("got %v, want %v", got, wantEGSH)
+	}
 }
 
 func TestAblationsRejectNonexistentAndContradictoryInterventions(t *testing.T) {

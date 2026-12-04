@@ -44,7 +44,15 @@ def save_signal(art_id: str, data: np.ndarray, sr: float, names: list[str], type
                 signal_kind: str = "continuous", segments: list[dict] | None = None, events: list[dict] | None = None) -> dict:
     """Persist a normalized_signal artifact (µV float32 .npy + record). Shared by preprocess, clean_artifacts, eeg.save_raw."""
     path = artifact_payload_path(art_id, "npy")
-    np.save(path, np.asarray(data, dtype=np.float32))
+    arr_f32 = np.asarray(data, dtype=np.float32)
+    np.save(path, arr_f32)
+    with open(path, "rb") as saved_file:
+        saved = np.load(saved_file, allow_pickle=False)
+    saved_checks = {
+        "shape": list(saved.shape), "shape_matches": saved.shape == data.shape,
+        "finite": bool(np.isfinite(saved).all()), "dtype": str(saved.dtype),
+        "sha256": sha256_of_file(path),
+    }
     duration = data.shape[1] / sr
     segments = segments if segments is not None else [{"start_sample": 0, "end_sample": data.shape[1],
                                                        "original_start_s": float(time_offset_s),
@@ -68,7 +76,8 @@ def save_signal(art_id: str, data: np.ndarray, sr: float, names: list[str], type
         "analysis": analysis_from_geometry(art_id, signal),
         "summary": {"n_channels": data.shape[0], "sample_rate_hz": sr, "duration_s": round(duration, 3),
                     "amplitude_unit": amplitude_unit(steps), "amplitude_unit_source": amplitude_unit_source(steps),
-                    "amplitude_unit_estimated": amplitude_unit_source(steps) in ("inferred", "format_assumption"), **summary},
+                    "amplitude_unit_estimated": amplitude_unit_source(steps) in ("inferred", "format_assumption"),
+                    "saved_signal_checks": saved_checks, **summary},
         "provenance": {"created_by": created_by, "params": params, "steps": steps},
     })
 
@@ -99,14 +108,61 @@ def preprocess(source_id: str, steps: list[dict]) -> dict:
             if dropped:
                 notes.append(f"去除非 EEG 通道：{', '.join(dropped)}")
         elif op == "pick_channels":
-            want = [_norm(c) for c in st.get("channels", [])]
-            idx = [i for i, n in enumerate(names) if _norm(n) in want]
-            idx.sort(key=lambda i: want.index(_norm(names[i])))
+            from eegagent.worker.channels import normalize_channel
+            req_ch = st.get("channels", [])
+            want_norm = [normalize_channel(c) for c in req_ch]
+            idx = []
+            for wn in want_norm:
+                matched = [i for i, n in enumerate(names) if normalize_channel(n) == wn and i not in idx]
+                if matched:
+                    idx.append(matched[0])
             if not idx:
-                raise ValueError(f"pick_channels：没有匹配的通道 {st.get('channels')}")
+                raise ValueError(f"pick_channels：没有匹配的通道 {req_ch}")
+            if len(idx) < len(want_norm):
+                missing = [c for c, wn in zip(req_ch, want_norm) if not any(normalize_channel(names[i]) == wn for i in idx)]
+                raise ValueError(f"pick_channels：以下请求通道不存在 {missing}")
             data, names, types = data[idx], [names[i] for i in idx], [types[i] for i in idx]
             applied.append("pick_channels")
             setting["channels"] = list(names)
+        elif op == "crop":
+            total_s = data.shape[1] / sr
+            raw_s0 = st.get("start_s", st.get("crop_start_s"))
+            raw_s1 = st.get("end_s", st.get("crop_end_s"))
+            s0 = 0.0 if raw_s0 is None else float(raw_s0)
+            s1 = total_s if raw_s1 is None else float(raw_s1)
+            if s0 < 0 or s1 > total_s + 1e-9 or s0 >= s1:
+                raise ValueError(f"crop 时间范围 {s0:g}–{s1:g} s 超出信号时长 {total_s:.3f} s")
+            a0, b0 = round(s0 * sr), min(data.shape[1], round(s1 * sr))
+            if b0 <= a0:
+                raise ValueError("crop 截取范围不足一个采样点")
+            pieces, transformed, mapped_events, cursor = [], [], [], 0
+            for segment in segments:
+                sa = max(a0, segment["start_sample"])
+                sb = min(b0, segment["end_sample"])
+                if sb <= sa:
+                    continue
+                piece = data[:, sa:sb]
+                shift_s = (sa - segment["start_sample"]) / sr
+                orig_start = segment["original_start_s"] + shift_s
+                orig_end = orig_start + (sb - sa) / sr
+                updated = dict(segment, start_sample=cursor, end_sample=cursor + (sb - sa),
+                               original_start_s=orig_start, original_end_s=orig_end)
+                if "epoch_tmin_s" in updated:
+                    updated["epoch_tmin_s"] += shift_s
+                transformed.append(updated)
+                pieces.append(piece)
+                for event in events:
+                    if sa / sr <= event["onset_s"] < sb / sr:
+                        mapped_events.append(dict(event, onset_s=cursor / sr + event["onset_s"] - sa / sr))
+                cursor += sb - sa
+            if not pieces:
+                raise ValueError(f"crop 时间范围 {s0:g}–{s1:g} s 内无有效连续段样本")
+            data, segments, events = np.concatenate(pieces, axis=1), transformed, mapped_events
+            actual_s0, actual_s1 = a0 / sr, b0 / sr
+            applied.append(f"crop_{actual_s0:g}_{actual_s1:g}")
+            setting.update(start_s=actual_s0, end_s=actual_s1, start_sample=a0, end_sample=b0,
+                           actual_duration_s=data.shape[1] / sr, baseline_subtracted=False,
+                           boundary_policy="slice without baseline subtraction; preserve original recording coordinates")
         elif op == "rereference":
             method = {"average": "car", "avg": "car", "common_average": "car"}.get(st.get("method", "car"), st.get("method", "car"))
             if method not in ("car", "channel"):
@@ -173,6 +229,39 @@ def preprocess(source_id: str, steps: list[dict]) -> dict:
                            phase="zero", boundary_policy="independent continuous segments")
             if method == "fir":
                 setting.update(fir_window="hamming", fir_design="firwin", filter_length="auto", pad="reflect_limited")
+        elif op in ("highpass", "lowpass"):
+            raw_fc = st.get("freq", st.get("freq_hz"))
+            if raw_fc is None:
+                raw_fc = st.get("low", st.get("low_hz")) if op == "highpass" else st.get("high", st.get("high_hz"))
+            cutoff = float(raw_fc if raw_fc is not None else (0.5 if op == "highpass" else 45.0))
+            order = int(st.get("order", 4))
+            method = st.get("method", "iir")
+            if method not in ("iir", "fir"):
+                raise ValueError(f"未知滤波方法：{method}；可用 iir（默认零相位 Butterworth）或 fir")
+            if method == "fir" and "order" in st:
+                raise ValueError("FIR 不接受 order：当前实现使用自动长度的窗函数滤波器")
+            if cutoff <= 0 or cutoff >= sr / 2:
+                raise ValueError(f"{op} 截止频率 {cutoff:g} Hz 超出有效范围 (0, {sr / 2:g}) Hz")
+            volt = _volt_rows(types)
+            if method == "fir":
+                import mne
+                l_freq = cutoff if op == "highpass" else None
+                h_freq = cutoff if op == "lowpass" else None
+                for segment in segments:
+                    a, b = segment["start_sample"], segment["end_sample"]
+                    data[volt, a:b] = mne.filter.filter_data(data[volt, a:b], sr, l_freq, h_freq, method="fir",
+                                                            phase="zero", fir_window="hamming", fir_design="firwin", verbose="ERROR")
+                applied.append(f"{op}_{cutoff:g}_fir")
+            else:
+                sos = sps.butter(order, cutoff, btype="highpass" if op == "highpass" else "lowpass", fs=sr, output="sos")
+                for segment in segments:
+                    a, b = segment["start_sample"], segment["end_sample"]
+                    data[volt, a:b] = sps.sosfiltfilt(sos, data[volt, a:b], axis=1)
+                applied.append(f"{op}_{cutoff:g}")
+            setting.update(cutoff_hz=cutoff, low_hz=cutoff if op == "highpass" else None,
+                           high_hz=cutoff if op == "lowpass" else None, method=method,
+                           order=order if method == "iir" else None, phase="zero",
+                           boundary_policy="independent continuous segments")
         elif op == "resample":
             target = float(st.get("target_hz"))
             if target <= 0:
@@ -298,8 +387,16 @@ def segment_signal(source_id: str, window_s: float, stride_s: float | None = Non
                          "segment_index": si, "pad_right_samples": int(round(w.pad_right_s * sr)),
                          **time_coordinates(segment, a / sr, b / sr, sr)})
     rows = [dict(rows[i], index=j) for j, i in enumerate(_uniform_indices(len(rows), max_windows or 0))]
+    first_orig = rows[0].get("original_time_range_s") if rows else None
+    last_orig = rows[-1].get("original_time_range_s") if rows else None
+    first_window_s = [round(float((first_orig or [rows[0]["start_s"], rows[0]["end_s"]])[0]), 4),
+                      round(float((first_orig or [rows[0]["start_s"], rows[0]["end_s"]])[1]), 4)] if rows else None
+    last_window_s = [round(float((last_orig or [rows[-1]["start_s"], rows[-1]["end_s"]])[0]), 4),
+                     round(float((last_orig or [rows[-1]["start_s"], rows[-1]["end_s"]])[1]), 4)] if rows else None
+    actual_covered_s = [first_window_s[0], last_window_s[1]] if rows else None
     support = {"window_s": float(window_s), "stride_s": stride, "partial": partial,
                "max_windows": max_windows, "n_windows": len(rows), "n_segments": len(geometry["segments"]),
+               "first_window_s": first_window_s, "last_window_s": last_window_s, "actual_covered_s": actual_covered_s,
                "boundary_policy": "windows never cross continuous-segment / epoch boundaries",
                "range_selection": "selected source range; actual support is recorded per window"}
     context = {**analysis_context(source_id, s0, s1), "window_support": support}
@@ -315,6 +412,7 @@ def segment_signal(source_id: str, window_s: float, stride_s: float | None = Non
         "time_range_s": [round(s0, 3), round(s1, 3)], "shape": [len(rows)],
         "signal": geometry, "analysis": context,
         "summary": {"n_windows": len(rows), "window_s": window_s, "stride_s": stride, "covers_s": [round(s0, 3), round(s1, 3)],
+                    "first_window_s": first_window_s, "last_window_s": last_window_s, "actual_covered_s": actual_covered_s,
                     "source": source_id, "boundary_policy": support["boundary_policy"]},
         "provenance": {"created_by": f"segment_signal@{VERSION}",
                        "params": {"source": source_id, "window_s": window_s, "stride_s": stride, "partial": partial, "max_windows": max_windows},
@@ -370,22 +468,37 @@ def _welch_settings(welch, sr: float, max_samples: int) -> tuple[int, int, str, 
         return nper, nper // 2, "hamming", "default"
     if not isinstance(welch, dict):
         raise ValueError("welch 需要对象，例如 {\"segment_s\": 2, \"overlap\": 0.5, \"window\": \"hamming\"}")
-    unknown = set(welch) - {"segment_s", "overlap", "window"}
+    unknown = set(welch) - {"segment_s", "overlap", "window", "nperseg", "noverlap"}
     if unknown:
-        raise ValueError(f"welch 不支持参数 {sorted(unknown)}；可用 segment_s、overlap、window")
-    segment_s = float(welch.get("segment_s", min(max(64, 2 * sr), max_samples) / sr))
-    overlap = float(welch.get("overlap", 0.5))
+        raise ValueError(f"welch 不支持参数 {sorted(unknown)}；可用 segment_s、overlap、nperseg、noverlap、window")
     window = welch.get("window", "hamming")
     if window not in WELCH_WINDOWS:
         raise ValueError(f"welch.window 需要是 {', '.join(WELCH_WINDOWS)} 之一")
-    if not (math.isfinite(overlap) and 0 <= overlap < 1):
-        raise ValueError("welch.overlap 需要在 [0, 1) 内，表示相邻子段重叠比例")
-    nper = int(round(segment_s * sr))
-    if not math.isfinite(segment_s) or nper < 8:
-        raise ValueError(f"welch.segment_s={segment_s:g} 在 {sr:g} Hz 下不足 8 个采样点")
-    if nper > max_samples:
-        raise ValueError(f"welch.segment_s={segment_s:g} s 超过分析窗口长度 {max_samples / sr:g} s；请缩短子段或加长窗口")
-    return nper, min(int(nper * overlap), nper - 1), window, "requested"
+    if welch.get("nperseg") is not None and welch.get("segment_s") is None:
+        raw_nper = float(welch["nperseg"])
+        if not math.isfinite(raw_nper) or int(round(raw_nper)) < 8:
+            raise ValueError(f"welch.nperseg={welch['nperseg']} 不足 8 个采样点")
+        nper = int(round(raw_nper))
+        if nper > max_samples:
+            raise ValueError(f"welch.nperseg={nper} 超过分析窗口长度 {max_samples} 个采样点（{max_samples / sr:g} s）；请减小 nperseg 或加长窗口")
+    else:
+        segment_s = float(welch.get("segment_s", min(max(64, 2 * sr), max_samples) / sr))
+        nper = int(round(segment_s * sr))
+        if not math.isfinite(segment_s) or nper < 8:
+            raise ValueError(f"welch.segment_s={segment_s:g} 在 {sr:g} Hz 下不足 8 个采样点")
+        if nper > max_samples:
+            raise ValueError(f"welch.segment_s={segment_s:g} s 超过分析窗口长度 {max_samples / sr:g} s；请缩短子段或加长窗口")
+    if welch.get("noverlap") is not None and welch.get("overlap") is None:
+        raw_nov = float(welch["noverlap"])
+        if not math.isfinite(raw_nov) or not (0 <= int(round(raw_nov)) < nper):
+            raise ValueError(f"welch.noverlap={welch['noverlap']} 需要在 [0, nperseg) 即 [0, {nper}) 内")
+        noverlap = int(round(raw_nov))
+    else:
+        overlap = float(welch.get("overlap", 0.5))
+        if not (math.isfinite(overlap) and 0 <= overlap < 1):
+            raise ValueError("welch.overlap 需要在 [0, 1) 内，表示相邻子段重叠比例")
+        noverlap = min(int(nper * overlap), nper - 1)
+    return nper, noverlap, window, "requested"
 
 
 def welch_by_segments(data: np.ndarray, sr: float, segments: list[dict], start_sample: int = 0,
@@ -455,6 +568,8 @@ def _hjorth(seg: np.ndarray):
 
 
 _BANDPASS_STEP_RE = re.compile(r"^bandpass_([0-9]+(?:\.[0-9]+)?)_([0-9]+(?:\.[0-9]+)?)(?:_fir)?$")
+_HIGHPASS_STEP_RE = re.compile(r"^highpass_([0-9]+(?:\.[0-9]+)?)(?:_fir)?$")
+_LOWPASS_STEP_RE = re.compile(r"^lowpass_([0-9]+(?:\.[0-9]+)?)(?:_fir)?$")
 
 
 def _confirmed_passband_limits(src_manifests: list[str], prov: list[str]) -> tuple[float | None, float | None]:
@@ -465,6 +580,12 @@ def _confirmed_passband_limits(src_manifests: list[str], prov: list[str]) -> tup
         if m:
             lo, hi = float(m.group(1)), float(m.group(2))
             low_lim = lo if low_lim is None else max(low_lim, lo)
+            high_lim = hi if high_lim is None else min(high_lim, hi)
+        elif mh := _HIGHPASS_STEP_RE.match(st):
+            lo = float(mh.group(1))
+            low_lim = lo if low_lim is None else max(low_lim, lo)
+        elif ml := _LOWPASS_STEP_RE.match(st):
+            hi = float(ml.group(1))
             high_lim = hi if high_lim is None else min(high_lim, hi)
     for mid in src_manifests or ():
         try:
@@ -495,9 +616,11 @@ def _confirmed_passband_limits(src_manifests: list[str], prov: list[str]) -> tup
 def extract_features(windows_id: str, features: list[str], bands: str = "standard", de_method: str = "libeer_filtfilt",
                      custom_bands: dict | None = None, welch: dict | None = None,
                      de_log_base: str = "2", de_ddof: int | None = None, de_order: int | None = None,
-                     de_filter_scope: str = "window") -> dict:
+                     de_filter_scope: str = "window", channels: list[str] | None = None) -> dict:
+    from eegagent.worker.channels import normalize_channel
     rec_w, payload, data, sr, names, prov, src = load_windows(windows_id)
     types = resolve_channel_types(payload["source"], names)
+    all_names, all_types = list(names), list(types)
     eeg_indices = [i for i, kind in enumerate(types) if kind == "eeg"]
     excluded = [name for name, kind in zip(names, types) if kind != "eeg"]
     if not eeg_indices:
@@ -505,6 +628,32 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
     data, names = data[eeg_indices], [names[i] for i in eeg_indices]
     if excluded:
         prov = prov + ["pick_eeg"]
+    if channels is not None:
+        if not isinstance(channels, (list, tuple)) or not channels:
+            raise ValueError("channels 不能为空；省略该参数表示使用全部 EEG 通道")
+        eeg_norm_map: dict[str, int] = {}
+        for i, n in enumerate(names):
+            eeg_norm_map.setdefault(normalize_channel(n), i)
+        non_eeg_norm = {normalize_channel(n): f"{n}({t})" for n, t in zip(all_names, all_types) if t != "eeg"}
+        picked_idx: list[int] = []
+        missing_ch: list[str] = []
+        rejected_non_eeg: list[str] = []
+        for req in channels:
+            rn = normalize_channel(str(req))
+            if rn in eeg_norm_map:
+                ci = eeg_norm_map[rn]
+                if ci not in picked_idx:
+                    picked_idx.append(ci)
+            elif rn in non_eeg_norm:
+                rejected_non_eeg.append(non_eeg_norm[rn])
+            else:
+                missing_ch.append(str(req))
+        if rejected_non_eeg:
+            raise ValueError(f"extract_features 仅计算 EEG 通道，不能包含外周/非 EEG 通道：{', '.join(rejected_non_eeg)}")
+        if missing_ch or not picked_idx:
+            raise ValueError(f"请求的 EEG 通道不存在：{missing_ch or list(channels)}；可用 EEG 通道：{names}")
+        data, names = data[picked_idx], [names[i] for i in picked_idx]
+        prov = prov + ["pick_channels"]
     if "de" in features and de_method not in ("libeer_filtfilt", "torcheeg_var"):
         raise ValueError(f"未知 DE 方法：{de_method}")
     if "de" in features and de_log_base not in ("2", "e", "10"):
@@ -518,11 +667,16 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
     effective_de_ddof = (0 if de_method == "torcheeg_var" else 1) if de_ddof is None else int(de_ddof)
     effective_de_order = (5 if de_method == "torcheeg_var" else 3) if de_order is None else int(de_order)
     de_unit_name = {"2": "bit", "e": "nat", "10": "hartley"}.get(de_log_base, "bit")
-    if bands not in BANDS:
-        raise ValueError(f"未知频带定义：{bands}")
     if not features:
         raise ValueError("至少选择一种特征")
     custom = _custom_band_map(custom_bands) if custom_bands is not None else None
+    if custom is not None:
+        bands = "standard"
+    else:
+        if bands in ("custom", "custom_bands"):
+            raise ValueError(f"bands={bands!r} 需要同时传入 custom_bands 对象，例如 {{\"alpha\": [8, 13]}}")
+        if bands not in BANDS:
+            raise ValueError(f"未知频带定义：{bands}")
     if custom is not None and "de" in features and de_method == "torcheeg_var":
         raise ValueError("torcheeg_var 的 DE 使用固定四频带；自定义频带请选 de_method=libeer_filtfilt")
     if custom is not None and "asymmetry" in features and "alpha" not in custom:
@@ -630,7 +784,8 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
                 out["band_stats"][wi, :, bi * 3 + 1] = spstats.kurtosis(x, axis=1)
                 out["band_stats"][wi, :, bi * 3 + 2] = spstats.skew(x, axis=1)
         if "connectivity" in features:
-            out["connectivity"][wi] = np.corrcoef(seg)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                out["connectivity"][wi] = np.corrcoef(seg)
         if "rms" in out:
             out["rms"][wi, :, 0] = np.sqrt(np.mean(seg ** 2, axis=1))
         if "line_length" in out:
@@ -656,6 +811,8 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
 
     # ---- persist
     requested = {}
+    if channels is not None:
+        requested["channels"] = list(names)
     if custom is not None:
         requested["custom_bands"] = {name: list(edges) for name, edges in custom.items()}
     if welch_source == "requested":
@@ -685,7 +842,13 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
                        "connectivity": names, "asymmetry": asym_pairs_found,
                        "spectral_entropy": ["spectral_entropy"], "rms": ["rms"],
                        "line_length": ["line_length"], "zero_crossing_rate": ["zero_crossing_rate"]}
-    summary: dict = {"n_windows": W, "n_channels": C, "bands": {b: list(band_map[b]) for b in band_names},
+    first_orig_w = wins[0].get("original_time_range_s") or [wins[0]["start_s"], wins[0]["end_s"]]
+    last_orig_w = wins[-1].get("original_time_range_s") or [wins[-1]["start_s"], wins[-1]["end_s"]]
+    first_w_s = [round(float(first_orig_w[0]), 4), round(float(first_orig_w[1]), 4)]
+    last_w_s = [round(float(last_orig_w[0]), 4), round(float(last_orig_w[1]), 4)]
+    summary: dict = {"n_windows": W, "n_channels": C, "first_window_s": first_w_s, "last_window_s": last_w_s,
+                     "actual_covered_s": [first_w_s[0], last_w_s[1]],
+                     "bands": {b: list(band_map[b]) for b in band_names},
                      "band_definition": "custom" if custom is not None else bands,
                      "band_names": band_names, "feature_components": {k: v for k, v in component_names.items() if k in arrays},
                      "feature_units": {"rms": amplitude_unit(prov), "line_length": amplitude_unit(prov) + "/sample", "zero_crossing_rate": "Hz"},
@@ -734,6 +897,7 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
             summary.setdefault("notes", []).append(
                 f"源信号已存在不可逆通带限制（{lim_desc}），以下频带完全位于阻带内，数值仅为滤波器残余响应而非真实脑电节律：{', '.join(attenuated)}"
             )
+    channel_means: dict[str, dict] = {}
     if "bandpower" in out:
         mean_bp = np.nanmean(out["bandpower"], axis=(0, 1))
         tot = np.nansum(mean_bp)
@@ -742,6 +906,13 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
             summary["mean_bandpower_uV2"] = summary["mean_bandpower"]
         summary["relative_bandpower"] = {b: _summary_number(mean_bp[i] / tot) if tot > 0 else None for i, b in enumerate(band_names)}
         summary["relative_bandpower_basis"] = [b for i,b in enumerate(band_names) if np.isfinite(mean_bp[i])]
+        if C <= 8:
+            per_ch_bp = np.nanmean(out["bandpower"], axis=0)
+            channel_means["bandpower"] = {
+                names[ci]: {b: round(float(per_ch_bp[ci, bi]), 6) if np.isfinite(per_ch_bp[ci, bi]) else None
+                            for bi, b in enumerate(band_names)}
+                for ci in range(C)
+            }
         if "alpha" in band_names and np.isfinite(out["bandpower"][:, :, band_names.index("alpha")]).any():
             ai = band_names.index("alpha")
             per_w = np.nanmean(out["bandpower"][:, :, ai], axis=1)
@@ -753,6 +924,13 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
             summary["alpha_by_channel_top5"] = [{"channel": names[i], "alpha_power": round(float(per_c[i]), 4)} for i in np.argsort(-per_c)[:5]]
     if "de" in out:
         summary["mean_de"] = {b: _summary_number(np.nanmean(out["de"][:, :, i])) for i, b in enumerate(de_band_names)}
+        if C <= 8:
+            per_ch_de = np.nanmean(out["de"], axis=0)
+            channel_means["de"] = {
+                names[ci]: {b: round(float(per_ch_de[ci, bi]), 6) if np.isfinite(per_ch_de[ci, bi]) else None
+                            for bi, b in enumerate(de_band_names)}
+                for ci in range(C)
+            }
         summary["de_bands"] = {b: list(de_bands[b]) for b in de_band_names}
         summary["de_band_names"] = de_band_names
         if unavailable_de_bands:
@@ -767,11 +945,21 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
                                 "implementation": "lfilter" if de_method == "torcheeg_var" else "sosfiltfilt",
                                 "scope": "continuous segments before slicing" if de_filter_scope == "continuous" else "within each observed window",
                                 "input_centering": "continuous segment" if de_filter_scope == "continuous" else "window mean"}
+    if channel_means:
+        summary["channel_means"] = channel_means
+    elif C > 8 and ("bandpower" in out or "de" in out):
+        summary["channel_means_note"] = (
+            "全导联逐通道特征数组已保存在当前 features 产物 (.npz) 中；"
+            "跨通道比值、跨试次/跨时段差值与 Top-K 排序请使用 run_python 调用 eeg.load_features(artifact_id) 精确计算，勿手算"
+        )
     if "hjorth" in out:
         h = np.nanmean(out["hjorth"], axis=(0, 1))
         summary["mean_hjorth"] = {"activity": round(float(h[0]), 4), "mobility": round(float(h[1]), 4), "complexity": round(float(h[2]), 4)}
     if "spectral_entropy" in out:
         summary["mean_spectral_entropy"] = round(float(np.nanmean(out["spectral_entropy"])), 4)
+    for tname in ("rms", "line_length", "zero_crossing_rate"):
+        if tname in out:
+            summary[f"mean_{tname}"] = _summary_number(np.nanmean(out[tname]))
     if "asymmetry" in features:
         if asym is not None:
             summary["alpha_asymmetry"] = {p: _summary_number(np.nanmean(asym[:, i])) for i, p in enumerate(asym_pairs_found)}
@@ -786,10 +974,28 @@ def extract_features(windows_id: str, features: list[str], bands: str = "standar
         else:
             summary["asymmetry_note"] = "没有可用的左右对称通道对（需要如 F3/F4、AF3/AF4 的 10-20 名称）"
     if "connectivity" in out:
+        import warnings
         summary["connectivity_method"] = "Pearson correlation"
-        cm = np.nanmean(out["connectivity"], axis=0)
-        iu = np.triu_indices(C, 1)
-        summary["mean_abs_connectivity"] = _summary_number(np.nanmean(np.abs(cm[iu]))) if C > 1 else None
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            cm = np.nanmean(out["connectivity"], axis=0)
+            iu = np.triu_indices(C, 1)
+            summary["n_channel_pairs"] = int(C * (C - 1) // 2)
+            summary["mean_connectivity"] = _summary_number(np.nanmean(cm[iu])) if C > 1 else None
+            summary["mean_abs_connectivity"] = _summary_number(np.nanmean(np.abs(cm[iu]))) if C > 1 else None
+        if C > 1:
+            pair_rows = [
+                {"pair": [names[int(i)], names[int(j)]], "r": round(float(cm[i, j]), 6)}
+                for i, j in zip(iu[0], iu[1])
+                if np.isfinite(cm[i, j])
+            ]
+            pair_rows.sort(key=lambda row: (-row["r"], row["pair"][0], row["pair"][1]))
+            summary["top_connectivity_pairs"] = pair_rows[:10]
+            summary["bottom_connectivity_pairs"] = sorted(pair_rows, key=lambda row: (row["r"], row["pair"][0], row["pair"][1]))[:5]
+            flat_in_corr = [names[ci] for ci in range(C) if any(np.ptp(data[ci, w["start_sample"]:w["end_sample"]]) == 0 for w in wins)]
+            if flat_in_corr:
+                summary["flat_channels_in_corr"] = flat_in_corr
+                summary.setdefault("notes", []).append(f"以下通道在部分或全部窗口中幅值恒定（方差为 0），其 Pearson 相关系数未定义（NaN）：{', '.join(flat_in_corr)}")
 
     geometry = signal_metadata(payload["source"])
     geometry.update(channel_names=names, channel_types=["eeg"] * len(names))

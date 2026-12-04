@@ -1,5 +1,5 @@
-// Package agent is the pi-shaped loop: build request → stream model → run tool calls → append results → repeat
-// until the model returns plain text. All EEG logic lives in the four hooks; the loop itself has none.
+// Package agent runs the streaming tool-execution loop over internal/harness primitives
+// while preserving full API compatibility with existing server, session, and hook callers.
 package agent
 
 import (
@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"eegagent/gateway/internal/contracts"
+	"eegagent/gateway/internal/domain/eeg"
+	"eegagent/gateway/internal/harness"
 	"eegagent/gateway/internal/llm"
 	"eegagent/gateway/internal/skills"
 )
@@ -21,7 +23,7 @@ const DefaultMaxTurns = 32
 
 var ErrTurnBudget = errors.New("已达到本轮执行轮数上限")
 
-// Event is what the loop emits over SSE. Names follow pi-agent-core with EEG additions.
+// Event is what the loop emits over SSE.
 type Event struct {
 	Type           string          `json:"type"`
 	Timestamp      time.Time       `json:"ts"`
@@ -43,18 +45,13 @@ type Event struct {
 	RawArguments   string          `json:"raw_arguments,omitempty"`
 }
 
-// Hooks are the only extension points. Any of them may be nil.
+// Hooks are the extension points invoked around model requests, tool calls, and turn completion.
 type Hooks struct {
-	// PrepareTool compiles a public tool plan into executable arguments before validation.
-	PrepareTool func(ctx context.Context, s *Session, call ToolCall) (ToolCall, error)
-	// PrepareRequest may replace the system prompt (e.g. inject memory/RAG) before every model request.
+	PrepareTool    func(ctx context.Context, s *Session, call ToolCall) (ToolCall, error)
 	PrepareRequest func(ctx context.Context, s *Session, system *string) error
-	// BeforeTool validates a call; returning (blocked=true, reason) turns the call into an error result for the model.
-	BeforeTool func(ctx context.Context, s *Session, call ToolCall) (blocked bool, reason string)
-	// AfterTool may rewrite the result (truncate, attach checks) before it is appended.
-	AfterTool func(ctx context.Context, s *Session, call ToolCall, result json.RawMessage, isErr bool) (json.RawMessage, bool)
-	// FinishTurn decides whether to force one more model request after a text-only answer.
-	FinishTurn func(ctx context.Context, s *Session, answer string) (cont bool, injected string)
+	BeforeTool     func(ctx context.Context, s *Session, call ToolCall) (blocked bool, reason string)
+	AfterTool      func(ctx context.Context, s *Session, call ToolCall, result json.RawMessage, isErr bool) (json.RawMessage, bool)
+	FinishTurn     func(ctx context.Context, s *Session, answer string) (cont bool, injected string)
 }
 
 type ToolCall struct {
@@ -73,51 +70,114 @@ type ProgressToolExecutor interface {
 	CallWithProgress(context.Context, string, json.RawMessage, func(json.RawMessage)) (json.RawMessage, error)
 }
 
-// Session is the linear transcript plus state the hooks need.
+// Session holds the conversation transcript, domain extension state, and execution evidence ledger.
 type Session struct {
-	ID                string
-	Title             string
-	ParentSessionID   string
-	DeletedAt         *time.Time
-	Mode              contracts.PermissionMode
-	Messages          []llm.Message // does not include the system message
-	ArchivedMessages  []llm.Message // complete transcript removed from model context by compaction
-	Manifests         []*contracts.Manifest
-	StagedManifests   []*contracts.Manifest // uploaded drafts, excluded from model context until submitted
-	Previews          map[string]json.RawMessage
-	Artifacts         []json.RawMessage
-	ScratchFiles      []string                   // files scripts wrote into this session's scratch dir
-	Knowledge         []json.RawMessage          // chunks retrieved for the current query
-	Sources           map[string]json.RawMessage // immutable excerpts available to this conversation
-	KnowledgeFacts    []json.RawMessage          // graph facts retrieved for the current query
-	KnowledgeQuery    string
-	KnowledgeUpdated  bool
-	Summaries         []string // compaction summaries, oldest first
-	Usage             []TurnUsage
-	ActiveSkill       *skills.Skill
-	Plan              []PlanStep // latest update_plan state, kept for history and long tasks
-	PreprocessRequest string
-	Preprocessing     []*PreprocessState
-	CompletionFailure string
-	ToolErrors        int // failed tool executions in the current run
-	Turn              int
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
-	Running           bool
-	LastError         string
-	LastStopped       bool
-	LLMModel          string
-	VisionModel       string
-	ImageObservations map[string]string
-	WorkspaceID       string
-	PendingInput      *InputRequest
-	mu                sync.Mutex
-	steerMu           sync.Mutex
-	steer             []llm.Message
-	runSeq            int // increments per Run; a plan only constrains the run that wrote it
-	planRun           int
-	completionChecks  int
-	runStart          int // index of the first transcript message of the current run
+	ID                 string
+	Title              string
+	ParentSessionID    string
+	DeletedAt          *time.Time
+	Mode               contracts.PermissionMode
+	Messages           []llm.Message
+	ArchivedMessages   []llm.Message
+	Manifests          []*contracts.Manifest
+	StagedManifests    []*contracts.Manifest
+	Previews           map[string]json.RawMessage
+	Artifacts          []json.RawMessage
+	ScratchFiles       []string
+	Knowledge          []json.RawMessage
+	Sources            map[string]json.RawMessage
+	KnowledgeFacts     []json.RawMessage
+	KnowledgeQuery     string
+	KnowledgeUpdated   bool
+	Summaries          []string
+	Usage              []TurnUsage
+	ActiveSkill        *skills.Skill
+	Plan               []PlanStep
+	CurrentUserRequest string
+	DomainState        map[string]json.RawMessage
+	Ledger             *harness.ExecutionEvidenceLedger
+	StopState          harness.StopHookState
+	// Legacy compatibility mirrors synchronized with DomainState["eeg.preprocess"].
+	PreprocessRequest   string
+	Preprocessing       []*PreprocessState
+	CompletionFailure   string
+	ToolErrors          int
+	Turn                int
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+	Running             bool
+	LastError           string
+	LastStopped         bool
+	LLMModel            string
+	VisionModel         string
+	ImageObservations   map[string]string
+	WorkspaceID         string
+	PendingInput        *InputRequest
+	mu                  sync.Mutex
+	steerMu             sync.Mutex
+	steer               []llm.Message
+	runSeq              int
+	planRun             int
+	completionChecks    int
+	runStart            int
+	toolsSinceStopBlock int
+}
+
+// SessionCarrier implementation for clean domain plugin access.
+func (s *Session) SessionID() string { return s.ID }
+func (s *Session) CurrentRunSeq() int {
+	if s.runSeq == 0 {
+		return 1
+	}
+	return s.runSeq
+}
+func (s *Session) CurrentTurn() int { return s.Turn }
+
+func (s *Session) CurrentUserPrompt() string {
+	if s.CurrentUserRequest != "" {
+		return s.CurrentUserRequest
+	}
+	if s.PreprocessRequest != "" {
+		return s.PreprocessRequest
+	}
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		m := s.Messages[i]
+		if m.Role == "user" && !strings.HasPrefix(strings.TrimSpace(m.Content), "<") {
+			return m.Content
+		}
+	}
+	return ""
+}
+
+func (s *Session) EvidenceLedger() *harness.ExecutionEvidenceLedger {
+	if s.Ledger == nil {
+		s.Ledger = harness.NewLedger()
+	}
+	return s.Ledger
+}
+
+func (s *Session) GetDomainState(key string, dst any) bool {
+	if s.DomainState == nil {
+		return false
+	}
+	raw, ok := s.DomainState[key]
+	if !ok || len(raw) == 0 {
+		return false
+	}
+	return json.Unmarshal(raw, dst) == nil
+}
+
+func (s *Session) SetDomainState(key string, val any) {
+	if s.DomainState == nil {
+		s.DomainState = map[string]json.RawMessage{}
+	}
+	if val == nil {
+		delete(s.DomainState, key)
+		return
+	}
+	if raw, err := json.Marshal(val); err == nil {
+		s.DomainState[key] = raw
+	}
 }
 
 type TurnUsage struct {
@@ -132,7 +192,7 @@ type TurnUsage struct {
 	InputEstimate    int      `json:"input_tokens_estimate,omitempty"`
 }
 
-// Steer queues a user message to be injected after the current tool batch (pi's steering queue).
+// Steer queues a user message to be injected after the current tool batch.
 func (s *Session) Steer(text string, presentation *llm.InputPresentation) {
 	s.steerMu.Lock()
 	defer s.steerMu.Unlock()
@@ -152,23 +212,25 @@ func (s *Session) DrainSteering() []llm.Message {
 type Compactor func(ctx context.Context, s *Session, emit func(Event)) error
 
 type Config struct {
-	LLM               *llm.Client
-	VisionLLM         *llm.Client
-	StorageDir        string
-	Executor          ToolExecutor
-	AllTools          map[string]contracts.ToolDefinition // worker tools by name
-	Skills            []*skills.Skill
-	SystemFn          func(s *Session) string // static prefix builder
-	FileCtxFn         func(s *Session) string // dynamic suffix builder
-	Hooks             Hooks
-	Compact           Compactor
-	Checkpoint        func(*Session) error // save complete transcript groups, never partial tool batches
-	MaxTurns          int
-	MaxToolsPer       int
-	InputPresentation *llm.InputPresentation
-	Ablations         []string
-	// HiddenTools withholds tool groups that are irrelevant to the current session (nil exposes all).
-	HiddenTools func(s *Session) map[string]bool
+	LLM                      *llm.Client
+	VisionLLM                *llm.Client
+	StorageDir               string
+	Executor                 ToolExecutor
+	AllTools                 map[string]contracts.ToolDefinition
+	Skills                   []*skills.Skill
+	SystemFn                 func(s *Session) string
+	FileCtxFn                func(s *Session) string
+	Hooks                    Hooks
+	Compact                  Compactor
+	Checkpoint               func(*Session) error
+	MaxTurns                 int
+	MaxToolsPer              int
+	InputPresentation        *llm.InputPresentation
+	Ablations                []string
+	DisablePreflightContract bool
+	DisableEvidenceLedger    bool
+	DisableDAGInvalidation   bool
+	HiddenTools              func(s *Session) map[string]bool
 }
 
 // Run processes one user message. An empty userText resumes a failed request's retained transcript.
@@ -180,7 +242,7 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 		cfg.MaxToolsPer = 8
 	}
 	s.mu.Lock()
-	if s.LLMModel == "" {
+	if s.LLMModel == "" && cfg.LLM != nil {
 		s.LLMModel = cfg.LLM.Model
 	}
 	s.Running = true
@@ -193,6 +255,11 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 	s.runStart = len(s.Messages)
 	s.completionChecks = 0
 	s.CompletionFailure = ""
+	s.StopState = harness.NewStopHookState(harness.DefaultMaxTotalStopBlocks)
+	s.toolsSinceStopBlock = 0
+	if !cfg.DisableEvidenceLedger {
+		_ = s.EvidenceLedger()
+	}
 	defer func() { s.Running = false; s.UpdatedAt = time.Now(); s.mu.Unlock() }()
 	if s.Title == "" {
 		s.Title = firstLine(userText, 40)
@@ -208,6 +275,10 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 		s.KnowledgeQuery = ""
 		now := time.Now()
 		s.Messages = append(s.Messages, llm.Message{Role: "user", Content: userText, Presentation: cfg.InputPresentation, Timestamp: &now})
+	} else {
+		// Resuming an existing transcript: synchronize any legacy Preprocessing slice into DomainState.
+		st := s.LoadPreprocessDomainState()
+		s.SavePreprocessDomainState(st)
 	}
 	checkpoint := func() error {
 		s.UpdatedAt = time.Now()
@@ -293,6 +364,7 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 					reflection = inject
 					message.Phase = "commentary"
 					s.Messages[len(s.Messages)-1].Phase = message.Phase
+					s.toolsSinceStopBlock = 0
 				}
 			}
 			if s.CompletionFailure != "" {
@@ -351,8 +423,9 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 		s.Messages = append(s.Messages, asst)
 		messageEmit(Event{Type: "message_completed", Timestamp: time.Now(), Phase: asst.Phase, CitationIDs: asst.CitationIDs})
 
-		if isParallelSafeBatch(calls, cfg.MaxToolsPer, s.PendingInput) {
+		if isParallelSafeBatch(cfg.AllTools, calls, cfg.MaxToolsPer, s.PendingInput) {
 			executeParallelReadonlyBatch(ctx, cfg, s, calls, messageEmit, emit)
+			s.toolsSinceStopBlock += len(calls)
 		} else {
 			for i, c := range calls {
 				if s.PendingInput != nil {
@@ -361,7 +434,7 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 					continue
 				}
 				if i >= cfg.MaxToolsPer {
-					result := errResult("tool_budget", fmt.Sprintf("本轮最多执行 %d 个工具；此调用未执行。请先使用已完成结果，再按需分批调用。", cfg.MaxToolsPer))
+					result := errResultWithCategory("tool_budget", fmt.Sprintf("本轮最多执行 %d 个工具；此调用未执行。请先使用已完成结果，再按需分批调用。", cfg.MaxToolsPer), harness.ErrCatPrecondition)
 					s.Messages = append(s.Messages, llm.Message{Role: "tool", ToolCallID: c.ID, Name: c.Name, Content: string(result)})
 					emit(Event{Type: "tool_execution_end", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Result: result, IsError: true})
 					continue
@@ -377,6 +450,7 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 					}
 					messageEmit(event)
 				})
+				s.toolsSinceStopBlock++
 				s.Messages = append(s.Messages, llm.Message{Role: "tool", ToolCallID: c.ID, Name: c.Name, Content: string(result), ToolPresentation: presentation})
 				if isErr {
 					s.ToolErrors++
@@ -407,11 +481,10 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 		}
 		emit(Event{Type: "turn_end", Timestamp: time.Now(), Turn: turn})
 	}
-	// Keep budget exhaustion recoverable; a summary cannot stand in for unfinished tool work.
 	budgetErr := fmt.Errorf("%w（%d 轮）；已完成结果已保留，可继续处理未完成事项", ErrTurnBudget, cfg.MaxTurns)
 	s.Messages = append(s.Messages, llm.Message{Role: "user", Content: "<reflection>\n本次执行达到轮数预算，工具已停止，任务尚未完成。只汇报工具已证实的已完成结果、未完成事项和实际存在的文件路径。明确这是未完成的部分结果，可以继续处理。\n</reflection>"})
 	system := cfg.SystemFn(s)
-	if cfg.Hooks.PrepareRequest != nil { // same knowledge/context injection as regular turns
+	if cfg.Hooks.PrepareRequest != nil {
 		if err := cfg.Hooks.PrepareRequest(ctx, s, &system); err != nil {
 			return "", errors.Join(budgetErr, err)
 		}
@@ -443,7 +516,11 @@ func requestMessages(cfg Config, s *Session, system string, resuming bool) []llm
 		msgs = append(msgs, llm.Message{Role: "user", Content: "<compaction_summary>\n" + s.Summaries[len(s.Summaries)-1] + "\n</compaction_summary>"})
 	}
 	msgs = append(msgs, s.Messages...)
-	latest := llm.Message{Role: "user", Content: "<latest_context>\n内部参考：当前工作区协议、文件与产物状态。继续处理最近的用户请求，按对话表达规则组织回复。\n" + cfg.FileCtxFn(s) + planContext(s) + preprocessingContext(s) + publicProgressContext(s) + "\n</latest_context>"}
+	contractCtx := ""
+	if !cfg.DisablePreflightContract {
+		contractCtx = preprocessingContext(s)
+	}
+	latest := llm.Message{Role: "user", Content: "<latest_context>\n内部参考：当前工作区协议、文件与产物状态。继续处理最近的用户请求，按对话表达规则组织回复。\n" + cfg.FileCtxFn(s) + planContext(s) + contractCtx + publicProgressContext(s) + "\n</latest_context>"}
 	if !isCrossModelVision(cfg) {
 		var imgs []llm.ImageInput
 		for _, manifest := range s.Manifests {
@@ -463,8 +540,6 @@ func requestMessages(cfg Config, s *Session, system string, resuming bool) []llm
 	return msgs
 }
 
-// Public progress is model-authored content grounded in the current task and completed tools.
-// Provider-supplied reasoning has its own transient stream, separate from conversation text.
 func publicProgressContext(s *Session) string {
 	planVisible := false
 	for i := len(s.Messages) - 1; i >= 0; i-- {
@@ -477,8 +552,7 @@ func publicProgressContext(s *Session) string {
 		}
 	}
 	for i := len(s.Messages) - 1; i >= 0 && s.Messages[i].Role == "tool"; i-- {
-		switch s.Messages[i].Name {
-		case "inspect_record", "preprocess", "clean_artifacts", "segment_signal", "extract_features", "analyze_signal", "workspace_quality", "run_python", "recognize_emotion", "run_model", "plot", "read_artifact", "export":
+		if eeg.IsSubstantiveAnalysisTool(s.Messages[i].Name) {
 			return "\n<progress_context>\n最新一批分析结果已经返回。若还需继续执行，先用 1–2 句公开分析进展概括结果中的一项具体发现，以及它决定的下一步；出现错误时说明实际原因与修正动作，再调用下一批工具。读取 skill、查询目录等准备步骤无需逐条播报，已说过的计划不重复。任务已完成就直接给最终发现和产物。\n</progress_context>"
 		}
 	}
@@ -511,23 +585,19 @@ func visibleToolSpecs(cfg Config, s *Session) []llm.ToolSpec {
 		if hidden[n] {
 			continue
 		}
-		if s.WorkspaceID == "" {
-			switch n {
-			case "workspace_files", "workspace_quality", "write_file", "edit_file", "save_to_workspace":
-				continue
-			}
+		if s.WorkspaceID == "" && eeg.RequiresAttachedWorkspace(n) {
+			continue
 		}
 		if def, ok := cfg.AllTools[n]; ok {
 			schema := def.InputSchema
 			description := def.Description
-			if n == "preprocess" {
+			if n == "preprocess" && !cfg.DisablePreflightContract {
 				schema = preprocessingSchema(schema)
 				description = contracts.PreprocessPlanDescription
 			}
 			specs = append(specs, llm.NewToolSpec(def.Name, description, schema))
 		}
 	}
-	// gateway-side tools
 	if len(cfg.Skills) > 0 {
 		specs = append(specs, llm.NewToolSpec("read_skill", "读取一个 skill 的完整说明。参数 name 取自 <available_skills>。读取后该 skill 被激活，作为本轮的方法建议。",
 			json.RawMessage(`{"type":"object","properties":{"name":{"type":"string"},"reference":{"type":"string","description":"skill 内 references/ 下的引用路径，如 references/api.md；也支持省略目录的 api.md。路径必须留在该 references 目录内。不填时读取 SKILL.md 正文。"}},"required":["name"]}`)))
@@ -541,7 +611,6 @@ func visibleToolSpecs(cfg Config, s *Session) []llm.ToolSpec {
 	return specs
 }
 
-// maxIdenticalFailures is how many times one exact call may fail in a run before the loop stops re-executing it.
 const maxIdenticalFailures = 2
 
 func canonicalArgs(raw json.RawMessage) string {
@@ -554,31 +623,15 @@ func canonicalArgs(raw json.RawMessage) string {
 }
 
 func parseToolErrorMessage(raw string) (bool, string, string) {
-	var structured struct {
-		Status string `json:"status"`
-		Error  struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.Unmarshal([]byte(raw), &structured) == nil && (structured.Status == "error" || structured.Error.Code != "") && structured.Error.Message != "" {
-		return true, structured.Error.Code, structured.Error.Message
-	}
-	var plain struct {
-		Status string `json:"status"`
-		Error  string `json:"error"`
-	}
-	if json.Unmarshal([]byte(raw), &plain) == nil && plain.Status == "error" && plain.Error != "" {
-		return true, "error", plain.Error
-	}
-	return false, "", ""
+	failed, code, _, msg := harness.ParseErrorPayload(raw)
+	return failed, code, msg
 }
 
-// identicalFailures counts earlier results in this run where the same tool with identical arguments returned an error.
-func (s *Session) identicalFailures(c ToolCall) (int, string) {
+func (s *Session) identicalFailures(c ToolCall) (int, harness.ErrorCategory, string) {
 	want := canonicalArgs(c.Args)
 	calls := map[string]bool{}
 	count, last := 0, ""
+	var lastCat harness.ErrorCategory
 	for i := s.runStart; i < len(s.Messages); i++ {
 		message := s.Messages[i]
 		for _, call := range message.ToolCalls {
@@ -589,37 +642,37 @@ func (s *Session) identicalFailures(c ToolCall) (int, string) {
 		if message.Role != "tool" || !calls[message.ToolCallID] {
 			continue
 		}
-		if failed, code, msg := parseToolErrorMessage(message.Content); failed {
+		if failed, code, cat, msg := harness.ParseErrorPayload(message.Content); failed {
 			count++
-			// Keep the underlying tool error; a guard refusal quoting it would nest on every repeat.
 			if code != "repeated_failure" {
 				last = msg
+				lastCat = cat
 			}
 		}
 	}
-	return count, last
+	return count, lastCat, last
 }
 
-// consecutiveSameErrorStreak counts consecutive recent failures of the same tool in this run that hit the exact same error message,
-// catching loops where the model tweaks irrelevant fields without fixing the root cause.
-func (s *Session) consecutiveSameErrorStreak(toolName, currentMsg string) int {
+// consecutiveSameErrorStreak counts consecutive recent failures of the same tool sharing the normalized ErrorFingerprint.
+func (s *Session) consecutiveSameErrorStreak(toolName, code, currentMsg string) int {
 	if currentMsg == "" {
 		return 0
 	}
+	wantFP := harness.ErrorFingerprint(toolName, code, currentMsg)
 	streak := 0
 	for i := len(s.Messages) - 1; i >= s.runStart; i-- {
 		m := s.Messages[i]
 		if m.Role != "tool" || m.Name != toolName {
 			continue
 		}
-		failed, code, msg := parseToolErrorMessage(m.Content)
+		failed, mCode, _, msg := harness.ParseErrorPayload(m.Content)
 		if !failed {
 			break
 		}
-		if code == "repeated_failure" {
+		if mCode == "repeated_failure" {
 			continue
 		}
-		if msg == currentMsg {
+		if harness.ErrorFingerprint(toolName, mCode, msg) == wantFP {
 			streak++
 		} else {
 			break
@@ -629,29 +682,12 @@ func (s *Session) consecutiveSameErrorStreak(toolName, currentMsg string) int {
 }
 
 func escalateRepeatedToolError(s *Session, toolName string, result json.RawMessage) json.RawMessage {
-	failed, code, msg := parseToolErrorMessage(string(result))
+	failed, code, cat, msg := harness.ParseErrorPayload(string(result))
 	if !failed || code == "repeated_failure" {
 		return result
 	}
-	prior := s.consecutiveSameErrorStreak(toolName, msg)
-	if prior < 1 {
-		return result
-	}
-	var payload map[string]any
-	if json.Unmarshal(result, &payload) != nil {
-		return result
-	}
-	hint := fmt.Sprintf("【连续 %d 次触发同一错误】仅微调无关字段无法解决此问题；请严格按报错修正缺失或冲突的核心参数，或改用其他适用工具。", prior+1)
-	if errObj, ok := payload["error"].(map[string]any); ok {
-		errObj["loop_warning"] = hint
-	} else {
-		payload["loop_warning"] = hint
-	}
-	updated, err := json.Marshal(payload)
-	if err != nil {
-		return result
-	}
-	return updated
+	prior := s.consecutiveSameErrorStreak(toolName, code, msg)
+	return harness.InjectLoopEscalation(result, prior+1, cat)
 }
 
 func deliveryPresentation(result json.RawMessage) json.RawMessage {
@@ -670,31 +706,63 @@ func deliveryPresentation(result json.RawMessage) json.RawMessage {
 	return body
 }
 
+func recordGuardFailureInLedger(cfg Config, s *Session, c ToolCall, code string, cat harness.ErrorCategory, msg string) {
+	if cfg.DisableEvidenceLedger {
+		return
+	}
+	s.EvidenceLedger().Append(harness.EvidenceRecord{
+		RunSeq:           s.CurrentRunSeq(),
+		Turn:             s.Turn,
+		CallID:           c.ID,
+		ToolName:         c.Name,
+		CanonicalArgsSHA: harness.CanonicalArgsDigest(c.Args),
+		Succeeded:        false,
+		ErrorCode:        code,
+		ErrorCategory:    cat,
+		ErrorFingerprint: harness.ErrorFingerprint(c.Name, code, msg),
+	}, nil)
+}
+
+func resolvedToolDef(all map[string]contracts.ToolDefinition, name string) (contracts.ToolDefinition, bool) {
+	def, ok := all[name]
+	if !ok {
+		return contracts.ToolDefinition{}, false
+	}
+	return eeg.EnrichToolDefinition(def), true
+}
+
 func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit func(Event)) (json.RawMessage, bool) {
-	if count, last := s.identicalFailures(c); count >= maxIdenticalFailures {
-		result := errResult("repeated_failure", fmt.Sprintf("%s 已用完全相同的参数在本次请求中失败 %d 次，此次未执行。上次错误：%s。重复调用不会得到不同结果：按错误修改参数、换用其他工具或方法，确实无法完成时向用户说明原因。", c.Name, count, last))
-		emit(Event{Type: "tool_execution_start", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Args: c.Args})
-		emit(Event{Type: "tool_execution_end", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Result: result, IsError: true})
-		return result, true
-	}
-	var prepareErr error
-	if cfg.Hooks.PrepareTool != nil {
-		prepared, err := cfg.Hooks.PrepareTool(ctx, s, c)
-		prepareErr = err
-		if err == nil {
-			c = prepared
-		}
-	}
 	if c.ArgumentsError != "" {
-		result := errResult("bad_args", c.ArgumentsError)
+		// Notify PrepareTool when present so malformed preprocess calls still register pending diagnostics without masking bad_args.
+		if cfg.Hooks.PrepareTool != nil && !cfg.DisablePreflightContract {
+			_, _ = cfg.Hooks.PrepareTool(ctx, s, c)
+		}
+		result := errResultWithCategory("bad_args", c.ArgumentsError, harness.ErrCatInvalidArgs)
+		recordGuardFailureInLedger(cfg, s, c, "bad_args", harness.ErrCatInvalidArgs, c.ArgumentsError)
 		emit(Event{Type: "tool_execution_end", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Result: result, IsError: true, ArgumentsError: c.ArgumentsError, RawArguments: string(c.Args)})
 		return result, true
 	}
-	if prepareErr != nil {
-		result := escalateRepeatedToolError(s, c.Name, errResult("bad_plan", prepareErr.Error()))
+	if count, cat, last := s.identicalFailures(c); count >= maxIdenticalFailures || (count >= 1 && cat == harness.ErrCatDomainInfeasible) {
+		msg := fmt.Sprintf("%s 已用完全相同的参数在本次请求中失败 %d 次，此次未执行。上次错误：%s。重复调用不会得到不同结果：按错误修改参数、换用其他工具或方法，确实无法完成时向用户说明原因。", c.Name, count, last)
+		if cat == "" {
+			cat = harness.ErrCatInvalidArgs
+		}
+		result := errResultWithCategory("repeated_failure", msg, cat)
 		emit(Event{Type: "tool_execution_start", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Args: c.Args})
 		emit(Event{Type: "tool_execution_end", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Result: result, IsError: true})
 		return result, true
+	}
+	if cfg.Hooks.PrepareTool != nil && !cfg.DisablePreflightContract {
+		prepared, err := cfg.Hooks.PrepareTool(ctx, s, c)
+		if err != nil {
+			cat := harness.ClassifyError("bad_plan", err.Error())
+			result := escalateRepeatedToolError(s, c.Name, errResultWithCategory("bad_plan", err.Error(), cat))
+			recordGuardFailureInLedger(cfg, s, c, "bad_plan", cat, err.Error())
+			emit(Event{Type: "tool_execution_start", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Args: c.Args})
+			emit(Event{Type: "tool_execution_end", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Result: result, IsError: true})
+			return result, true
+		}
+		c = prepared
 	}
 	emit(Event{Type: "tool_execution_start", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Args: c.Args})
 	var result json.RawMessage
@@ -702,13 +770,15 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 
 	if cfg.Hooks.BeforeTool != nil {
 		if blocked, reason := cfg.Hooks.BeforeTool(ctx, s, c); blocked {
-			result = escalateRepeatedToolError(s, c.Name, errResult("blocked", reason))
-			isErr = true
+			cat := harness.ClassifyError("blocked", reason)
+			result = escalateRepeatedToolError(s, c.Name, errResultWithCategory("blocked", reason, cat))
+			recordGuardFailureInLedger(cfg, s, c, "blocked", cat, reason)
 			emit(Event{Type: "tool_execution_end", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Result: result, IsError: true})
 			return result, true
 		}
 	}
 
+	var toolDef contracts.ToolDefinition
 	switch c.Name {
 	case "inspect_image":
 		result, isErr = executeInspectImage(ctx, cfg, s, c.Args)
@@ -717,7 +787,7 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 	case "request_user_input":
 		request, err := newInputRequest(c.ID, c.Args)
 		if err != nil {
-			result, isErr = errResult("bad_question", err.Error()), true
+			result, isErr = errResultWithCategory("bad_question", err.Error(), harness.ErrCatInvalidArgs), true
 			break
 		}
 		s.PendingInput = request
@@ -734,7 +804,7 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 			if sk.Name == a.Name {
 				if sk.DisableModelInvocation {
 					found = true
-					result, isErr = errResult("manual_skill", "该 skill 仅允许用户通过 / 命令选择"), true
+					result, isErr = errResultWithCategory("manual_skill", "该 skill 仅允许用户通过 / 命令选择", harness.ErrCatPrecondition), true
 					break
 				}
 				s.ActiveSkill = sk
@@ -750,7 +820,7 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 				}
 				instructions, err := sk.Read(a.Reference)
 				if err != nil {
-					result, isErr = errResult("skill_reference", err.Error()), true
+					result, isErr = errResultWithCategory("skill_reference", err.Error(), harness.ErrCatInvalidArgs), true
 					break
 				}
 				result, _ = json.Marshal(map[string]any{"status": "ok", "skill": sk.Name, "instructions": instructions,
@@ -758,11 +828,13 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 			}
 		}
 		if !found {
-			result, isErr = errResult("unknown_skill", "no skill named "+a.Name), true
+			result, isErr = errResultWithCategory("unknown_skill", "no skill named "+a.Name, harness.ErrCatPrecondition), true
 		}
 	default:
-		if _, ok := cfg.AllTools[c.Name]; !ok {
-			result, isErr = errResult("unknown_tool", "tool not visible or not registered: "+c.Name), true
+		var ok bool
+		toolDef, ok = resolvedToolDef(cfg.AllTools, c.Name)
+		if !ok {
+			result, isErr = errResultWithCategory("unknown_tool", "tool not visible or not registered: "+c.Name, harness.ErrCatPrecondition), true
 			break
 		}
 		args := withSession(c.Args, s.ID)
@@ -774,7 +846,7 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 		}
 		var body json.RawMessage
 		var err error
-		if executor, ok := cfg.Executor.(ProgressToolExecutor); ok && (c.Name == "run_model" || c.Name == "recognize_emotion" || c.Name == "workspace_quality" || c.Name == "analyze_signal" || c.Name == "run_python" || c.Name == "clean_artifacts") {
+		if executor, canStream := cfg.Executor.(ProgressToolExecutor); canStream && (toolDef.Async || toolDef.StreamsProgress) {
 			body, err = executor.CallWithProgress(ctx, c.Name, args, func(progress json.RawMessage) {
 				emit(Event{Type: "tool_execution_progress", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Result: progress})
 			})
@@ -786,7 +858,8 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 			if len(body) > 0 && json.Valid(body) {
 				result = body
 			} else {
-				result = errResult("worker_error", err.Error())
+				cat := harness.ClassifyError("worker_error", err.Error())
+				result = errResultWithCategory("worker_error", err.Error(), cat)
 			}
 		} else {
 			result = body
@@ -796,15 +869,39 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 	presentation := result
 	if cfg.Hooks.AfterTool != nil {
 		result, isErr = cfg.Hooks.AfterTool(ctx, s, c, result, isErr)
+	} else if !cfg.DisableEvidenceLedger {
+		// Ensure ledger capture even when custom/minimal test Hooks omit AfterTool.
+		env, nodes, stripped := harness.ExtractAndStripEvidence(c.Name, c.Args, result, isErr)
+		result = stripped
+		rec := harness.EvidenceRecord{
+			RunSeq:           s.CurrentRunSeq(),
+			Turn:             s.Turn,
+			CallID:           c.ID,
+			ToolName:         c.Name,
+			CanonicalArgsSHA: harness.CanonicalArgsDigest(c.Args),
+			Succeeded:        !isErr,
+		}
+		if env != nil {
+			rec.Lineage = env.Lineage
+			rec.Coverage = env.Coverage
+			rec.Channels = env.Channels
+			rec.EffectiveParams = env.EffectiveParams
+			rec.Integrity = env.Integrity
+		}
+		if isErr {
+			_, code, cat, msg := harness.ParseErrorPayload(string(result))
+			rec.ErrorCode, rec.ErrorCategory, rec.ErrorFingerprint = code, cat, harness.ErrorFingerprint(c.Name, code, msg)
+		}
+		s.EvidenceLedger().Append(rec, nodes)
 	}
 	if isErr {
 		result = escalateRepeatedToolError(s, c.Name, result)
 	}
-	if isErr && c.Name != "run_python" {
+	if isErr && !toolDef.PartialResultOnError {
 		presentation = result
 	}
 	emit(Event{Type: "tool_execution_end", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Result: presentation, IsError: isErr})
-	if !isErr || c.Name == "run_python" {
+	if !isErr || toolDef.PartialResultOnError {
 		var out struct {
 			Artifact  json.RawMessage   `json:"artifact"`
 			Artifacts []json.RawMessage `json:"artifacts"`
@@ -823,7 +920,6 @@ func executeOne(ctx context.Context, cfg Config, s *Session, c ToolCall, emit fu
 	return result, isErr
 }
 
-// withSession adds the hidden _session_id argument so the worker can scope scratch dirs and file roots.
 func withSession(args json.RawMessage, sessionID string) json.RawMessage {
 	if sessionID == "" {
 		return args
@@ -844,8 +940,11 @@ func withSession(args json.RawMessage, sessionID string) json.RawMessage {
 }
 
 func errResult(code, msg string) json.RawMessage {
-	b, _ := json.Marshal(map[string]any{"status": "error", "error": map[string]any{"code": code, "message": msg, "recoverable": true}})
-	return b
+	return harness.BuildErrorResult(code, msg, harness.ClassifyError(code, msg))
+}
+
+func errResultWithCategory(code, msg string, cat harness.ErrorCategory) json.RawMessage {
+	return harness.BuildErrorResult(code, msg, cat)
 }
 
 func firstLine(s string, max int) string {
@@ -863,7 +962,6 @@ func startMessage(emit func(Event)) (string, func(Event)) {
 		event.MessageID = id
 		emit(event)
 	}
-	// A chat-completions provider cannot identify text as commentary until it also emits a tool call.
 	messageEmit(Event{Type: "message_started", Timestamp: time.Now(), Phase: "pending"})
 	return id, messageEmit
 }
@@ -874,7 +972,6 @@ func clearTransientReasoning(s *Session) {
 	}
 }
 
-// streamTurn runs one model request, forwarding public content deltas and assembling tool calls.
 func streamTurn(ctx context.Context, c *llm.Client, msgs []llm.Message, tools []llm.ToolSpec, emit func(Event)) (string, []ToolCall, *llm.Usage, error) {
 	text, _, calls, usage, err := streamTurnWithReasoning(ctx, c, msgs, tools, emit)
 	return text, calls, usage, err
@@ -961,23 +1058,16 @@ func streamTurnWithReasoning(ctx context.Context, c *llm.Client, msgs []llm.Mess
 	return text.String(), reasoning.String(), calls, usage, nil
 }
 
-var parallelReadonlyTools = map[string]bool{
-	"search_knowledge": true,
-	"knowledge_graph":  true,
-	"read_document":    true,
-	"read_file":        true,
-	"read_artifact":    true,
-	"list_files":       true,
-	"list_models":      true,
-	"device_lookup":    true,
-}
-
-func isParallelSafeBatch(calls []ToolCall, maxTools int, pending *InputRequest) bool {
+func isParallelSafeBatch(all map[string]contracts.ToolDefinition, calls []ToolCall, maxTools int, pending *InputRequest) bool {
 	if pending != nil || len(calls) <= 1 || len(calls) > maxTools {
 		return false
 	}
 	for _, c := range calls {
-		if c.ArgumentsError != "" || !parallelReadonlyTools[c.Name] {
+		if c.ArgumentsError != "" {
+			return false
+		}
+		def, ok := resolvedToolDef(all, c.Name)
+		if !ok || def.ExecutionMode != "readonly_parallel" {
 			return false
 		}
 	}
@@ -995,20 +1085,25 @@ func executeParallelReadonlyBatch(ctx context.Context, cfg Config, s *Session, c
 	var wg sync.WaitGroup
 
 	for i, c := range preparedCalls {
-		if count, last := s.identicalFailures(c); count >= maxIdenticalFailures {
+		if count, cat, last := s.identicalFailures(c); count >= maxIdenticalFailures || (count >= 1 && cat == harness.ErrCatDomainInfeasible) {
+			if cat == "" {
+				cat = harness.ErrCatInvalidArgs
+			}
 			messageEmit(Event{Type: "tool_execution_start", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Args: c.Args})
 			outcomes[i] = outcome{
 				shortCircuit: true,
-				result:       errResult("repeated_failure", fmt.Sprintf("%s 已用完全相同的参数在本次请求中失败 %d 次，此次未执行。上次错误：%s。重复调用不会得到不同结果：按错误修改参数、换用其他工具或方法，确实无法完成时向用户说明原因。", c.Name, count, last)),
+				result:       errResultWithCategory("repeated_failure", fmt.Sprintf("%s 已用完全相同的参数在本次请求中失败 %d 次，此次未执行。上次错误：%s。重复调用不会得到不同结果：按错误修改参数、换用其他工具或方法，确实无法完成时向用户说明原因。", c.Name, count, last), cat),
 				isErr:        true,
 			}
 			continue
 		}
-		if cfg.Hooks.PrepareTool != nil {
+		if cfg.Hooks.PrepareTool != nil && !cfg.DisablePreflightContract {
 			prepared, err := cfg.Hooks.PrepareTool(ctx, s, c)
 			if err != nil {
+				cat := harness.ClassifyError("bad_plan", err.Error())
+				recordGuardFailureInLedger(cfg, s, c, "bad_plan", cat, err.Error())
 				messageEmit(Event{Type: "tool_execution_start", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Args: c.Args})
-				outcomes[i] = outcome{shortCircuit: true, result: errResult("bad_plan", err.Error()), isErr: true}
+				outcomes[i] = outcome{shortCircuit: true, result: errResultWithCategory("bad_plan", err.Error(), cat), isErr: true}
 				continue
 			}
 			c = prepared
@@ -1017,12 +1112,14 @@ func executeParallelReadonlyBatch(ctx context.Context, cfg Config, s *Session, c
 		messageEmit(Event{Type: "tool_execution_start", Timestamp: time.Now(), ToolCallID: c.ID, ToolName: c.Name, Args: c.Args})
 		if cfg.Hooks.BeforeTool != nil {
 			if blocked, reason := cfg.Hooks.BeforeTool(ctx, s, c); blocked {
-				outcomes[i] = outcome{shortCircuit: true, result: errResult("blocked", reason), isErr: true}
+				cat := harness.ClassifyError("blocked", reason)
+				recordGuardFailureInLedger(cfg, s, c, "blocked", cat, reason)
+				outcomes[i] = outcome{shortCircuit: true, result: errResultWithCategory("blocked", reason, cat), isErr: true}
 				continue
 			}
 		}
 		if _, ok := cfg.AllTools[c.Name]; !ok || cfg.Executor == nil {
-			outcomes[i] = outcome{shortCircuit: true, result: errResult("unknown_tool", "tool not visible or not registered: "+c.Name), isErr: true}
+			outcomes[i] = outcome{shortCircuit: true, result: errResultWithCategory("unknown_tool", "tool not visible or not registered: "+c.Name, harness.ErrCatPrecondition), isErr: true}
 			continue
 		}
 		args := withSession(c.Args, s.ID)
@@ -1041,7 +1138,8 @@ func executeParallelReadonlyBatch(ctx context.Context, cfg Config, s *Session, c
 				if len(body) > 0 && json.Valid(body) {
 					outcomes[idx] = outcome{result: body, isErr: true}
 				} else {
-					outcomes[idx] = outcome{result: errResult("worker_error", err.Error()), isErr: true}
+					cat := harness.ClassifyError("worker_error", err.Error())
+					outcomes[idx] = outcome{result: errResultWithCategory("worker_error", err.Error(), cat), isErr: true}
 				}
 				return
 			}

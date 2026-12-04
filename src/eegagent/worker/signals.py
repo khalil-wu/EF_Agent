@@ -180,6 +180,8 @@ def filter_bounds(steps: list[str], declared: dict) -> tuple[float, float | None
             lowpass = min(lowpass, float(match[2])) if lowpass is not None else float(match[2])
         elif match := re.match(r"highpass_([\d.]+)", step):
             highpass = max(highpass, float(match[1]))
+        elif match := re.match(r"lowpass_([\d.]+)", step):
+            lowpass = min(lowpass, float(match[1])) if lowpass is not None else float(match[1])
     return highpass, lowpass
 
 

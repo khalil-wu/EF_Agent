@@ -359,3 +359,22 @@ func TestLargeScriptResultKeepsWorkspaceDestinationsAndDiagnosticPaths(t *testin
 		t.Fatalf("saved file reference changed: %+v", parsed.Files[0])
 	}
 }
+
+func TestOversizedInspectRecordRetainsRangeQuality(t *testing.T) {
+	body := marshalForTest(t, map[string]any{
+		"status": "ok",
+		"range_quality": map[string]any{
+			"scope":                  "full_record",
+			"line_noise_50hz_ratio":  0.491,
+			"top_line_noise_channels": []string{"O1", "O2"},
+		},
+		"manifest": map[string]any{
+			"manifest_id": "sig_deap01",
+			"notes":       strings.Repeat("header padding ", 1200),
+		},
+	})
+	result := budgetToolResult(body, maxToolResultChars)
+	if len(result) > maxToolResultChars || !strings.Contains(string(result), `"range_quality"`) || !strings.Contains(string(result), `0.491`) || !strings.Contains(string(result), `"O1"`) {
+		t.Fatalf("budgetToolResult dropped top-level range_quality: %s", result)
+	}
+}

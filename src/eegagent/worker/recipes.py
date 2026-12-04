@@ -80,7 +80,7 @@ def export_python(source_id: str) -> dict:
         if record["provenance"]["created_by"].startswith("export@"):
             params = record["provenance"]["params"]
             output_kind, target = params["kind"], params["source"]
-            if output_kind not in {"csv", "json", "signal_csv", "signal_edf"}:
+            if output_kind not in {"csv", "json", "signal_csv", "signal_edf", "signal_npy"}:
                 raise ValueError(f"无法导出复现脚本：不支持 export(kind={output_kind!r}) 作为数值重放目标")
         target_record = load_artifact(target) if target.startswith("art_") else load_manifest(target)
         kind = target_record.get("kind", "normalized_signal")

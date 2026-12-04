@@ -7,12 +7,15 @@ import (
 	"strings"
 	"time"
 
+	"eegagent/gateway/internal/harness"
 	"eegagent/gateway/internal/llm"
 )
 
-// Linear compaction (PRD §12.1, v1). When the transcript exceeds the token budget, everything except the
-// last keepTail messages is summarized by one separate LLM call using the EEG template, then replaced.
-// Artifact and manifest ids must survive verbatim; the prompt says so and the hook keeps runtime_context anyway.
+// Linear compaction with microcompact-first policy. When the transcript exceeds the token budget:
+// 1. Zero-token microcompaction first folds oversized early tool payloads in-place; if total tokens drop below 85%
+//    of maxTokens, no LLM summarization call is needed.
+// 2. Otherwise, messages before keepTail are summarized by one LLM call while Session.Ledger and Session.DomainState
+//    remain intact verbatim.
 
 const summarySystem = `你负责给后续分析留下简洁的内部交接摘要。按下面结构记录与当前任务有关的事实，空章节省略。
 manifest id（sig_…）、artifact id（art_…）、关键通道名、时间范围和数值原样保留。用户明确提供的元数据、已经回答的问题和最新修正优先于早先推断。
@@ -72,7 +75,7 @@ func estimate(s string) int {
 	return cjk + other/4
 }
 
-// DefaultCompactor returns a Compactor that triggers above maxTokens and keeps the last keepTail messages.
+// DefaultCompactor triggers above maxTokens, running zero-token microcompaction first before LLM summarization.
 func DefaultCompactor(client *llm.Client, maxTokens, keepTail int, requestSize func(*Session) int) Compactor {
 	if maxTokens <= 0 {
 		maxTokens = 60000
@@ -89,13 +92,26 @@ func DefaultCompactor(client *llm.Client, maxTokens, keepTail int, requestSize f
 			return nil
 		}
 		cut := len(s.Messages) - keepTail
-		// never cut inside an assistant(tool_calls)/tool group: move the cut back to a user or plain assistant message
+		// Never cut inside an assistant(tool_calls)/tool group: move the cut back to a user or plain assistant message.
 		for cut > 0 && (s.Messages[cut].Role == "tool" || (s.Messages[cut].Role == "assistant" && len(s.Messages[cut].ToolCalls) > 0)) {
 			cut--
 		}
 		if cut < 2 {
 			return nil
 		}
+
+		// Step 1: Microcompact-first (0 LLM tokens). If folding early oversized tool outputs drops below 85% of budget, skip LLM call.
+		compacted := microcompactToolResults(s.Messages[:cut])
+		if compacted > 0 {
+			afterMicro := requestSize(s)
+			if harness.ShouldSkipLLMCompaction(compacted, afterMicro, maxTokens) {
+				emit(Event{Type: "compaction_start", Timestamp: time.Now(), Text: fmt.Sprintf("%d tokens, microcompacting %d early tool outputs", total, compacted)})
+				emit(Event{Type: "compaction_end", Timestamp: time.Now(), Text: fmt.Sprintf("microcompacted %d tool outputs (%d -> %d tokens), kept %d messages", compacted, total, afterMicro, len(s.Messages))})
+				return nil
+			}
+			total = afterMicro
+		}
+
 		emit(Event{Type: "compaction_start", Timestamp: time.Now(), Text: fmt.Sprintf("%d tokens, compacting %d messages", total, cut)})
 
 		var prev string
@@ -113,9 +129,7 @@ func DefaultCompactor(client *llm.Client, maxTokens, keepTail int, requestSize f
 			if ctx.Err() != nil {
 				return err
 			}
-			// Graceful microcompaction fallback (Claude Code style): fold oversized early tool payloads
-			// in-place and verify that context actually dropped below budget before continuing.
-			if microcompactToolResults(s.Messages[:cut]) > 0 && requestSize(s) < maxTokens {
+			if compacted > 0 && requestSize(s) < maxTokens {
 				emit(Event{Type: "compaction_end", Timestamp: time.Now(), Text: fmt.Sprintf("microcompacted early tool outputs, kept %d messages", len(s.Messages))})
 				return nil
 			}
@@ -130,8 +144,6 @@ func DefaultCompactor(client *llm.Client, maxTokens, keepTail int, requestSize f
 	}
 }
 
-// adjustRunStartAfterCut shifts runStart when earlier messages are archived so per-run loop detection,
-// ranToolThisRun, and artifact health checks never index past len(s.Messages).
 func (s *Session) adjustRunStartAfterCut(cut int) {
 	if cut <= 0 {
 		return
@@ -143,7 +155,6 @@ func (s *Session) adjustRunStartAfterCut(cut int) {
 	}
 }
 
-// stripResidualToolMarkup removes raw <tool_call> or DSML blocks if a model accidentally emits tool markup during prose summarization (Codex compact.rs pitfall).
 func stripResidualToolMarkup(summary string) string {
 	for _, pair := range [][2]string{{"<tool_call>", "</tool_call>"}, {"<｜DSML｜function_calls>", "</｜DSML｜function_calls>"}} {
 		for {
@@ -165,16 +176,17 @@ func stripResidualToolMarkup(summary string) string {
 func microcompactToolResults(msgs []llm.Message) int {
 	compacted := 0
 	for i := range msgs {
-		if msgs[i].Role == "tool" && len(msgs[i].Content) > toolResultMaxChars {
-			msgs[i].Content = strings.ToValidUTF8(msgs[i].Content[:toolResultMaxChars], "") +
-				fmt.Sprintf(" ...[microcompacted %d chars; artifacts retained in runtime_context]", len(msgs[i].Content)-toolResultMaxChars)
-			compacted++
+		if msgs[i].Role == "tool" {
+			if clipped, ok := harness.MicrocompactContent(msgs[i].Content, toolResultMaxChars); ok {
+				msgs[i].Content = clipped
+				compacted++
+			}
 		}
 	}
 	return compacted
 }
 
-const toolResultMaxChars = 2000 // same value as pi's serializeConversation
+const toolResultMaxChars = 2000
 
 func serialize(msgs []llm.Message) string {
 	var b strings.Builder

@@ -124,6 +124,22 @@ def save_artifact(record: dict) -> dict:
     record.setdefault("provenance", {}).setdefault("created_at", now_iso())
     record["provenance"].setdefault("params", {})
     record["provenance"].setdefault("steps", [])
+    uri = record.get("uri")
+    if uri and isinstance(record.get("summary"), dict):
+        try:
+            payload_file = Path(relocate(uri))
+            if payload_file.exists() and payload_file.is_file():
+                digest = sha256_of_file(payload_file)
+                record["summary"].setdefault("sha256", digest)
+                if "inspection" not in record["summary"]:
+                    from eegagent.worker.sandbox import inspect_payload_file
+                    inspection = inspect_payload_file(payload_file)
+                    if inspection is not None:
+                        record["summary"]["inspection"] = inspection
+                elif isinstance(record["summary"]["inspection"], dict):
+                    record["summary"]["inspection"].setdefault("sha256", digest)
+        except Exception:  # noqa: BLE001
+            pass
     out = ensure_layout() / "artifacts" / f"{record['artifact_id']}.json"
     out.write_text(json.dumps(record, ensure_ascii=False, indent=2, default=_json_default), encoding="utf-8")
     from eegagent.worker.files import grant_files

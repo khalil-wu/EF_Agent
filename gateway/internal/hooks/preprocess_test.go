@@ -278,3 +278,25 @@ func TestInvalidNativePlanRemainsIncompleteInsteadOfSkippingExecution(t *testing
 		t.Fatal("invalid plan was accepted as a completed task")
 	}
 }
+
+func TestQuoteNormalizationAllowsBacktickStrippedAndHalfWidthQuotes(t *testing.T) {
+	s := &agent.Session{
+		CurrentUserRequest: "请对 `[3, 63)` 秒（刺激段）做 **4–45 Hz** 四阶 Butterworth 带通滤波，不增加其他处理。",
+		Manifests:          []*contracts.Manifest{{ManifestID: "sig_123456", Modality: "eeg"}},
+	}
+	req := &agent.PreprocessRequirements{
+		Quote:      "请对 [3, 63) 秒(刺激段)做 4-45 Hz 四阶 Butterworth 带通滤波, 不增加其他处理.",
+		ExactSteps: true,
+		Steps: []map[string]any{
+			{"op": "crop", "start_s": float64(3), "end_s": float64(63)},
+			{"op": "bandpass", "low": float64(4), "high": float64(45), "method": "iir", "order": float64(4)},
+		},
+	}
+	call := processingCall("sig_123456", []map[string]any{
+		{"op": "crop", "start_s": float64(3), "end_s": float64(63)},
+		{"op": "bandpass", "low": float64(4), "high": float64(45), "method": "iir", "order": float64(4)},
+	}, req)
+	if blocked, reason := beforePreprocess(s, call); blocked {
+		t.Fatalf("normalized user quote without backticks/full-width punctuation was rejected: %s", reason)
+	}
+}

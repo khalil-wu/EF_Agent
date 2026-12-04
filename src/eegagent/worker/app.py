@@ -30,7 +30,7 @@ from pydantic import BaseModel
 
 from eegagent.worker import knowledge
 from eegagent.worker.store import ensure_layout, load_artifact, load_manifest, resolve_inside_storage
-from eegagent.worker.tools import CLEANING_METHODS, CLEANING_MISSING, DISPATCH, TOOL_DEFINITIONS, run_tool
+from eegagent.worker.tools import CLEANING_METHODS, CLEANING_MISSING, DISPATCH, TOOL_DEFINITIONS, empty_execution_evidence, run_tool
 from eegagent.worker.script_jobs import stop_script
 from eegagent.worker.models import list_models
 from eegagent.knowledge.documents import get_document_chunk
@@ -233,19 +233,24 @@ def _missing_argument_message(name: str, exc: KeyError) -> str:
 @app.post("/tools/{name}")
 def call_tool(name: str, body: ToolCall):
     if name not in DISPATCH:
-        return JSONResponse({"status": "error", "error": {"code": "unknown_tool", "message": f"unknown tool: {name}", "recoverable": False}}, status_code=404)
+        return JSONResponse({"status": "error", "error": {"code": "unknown_tool", "message": f"unknown tool: {name}", "recoverable": False},
+                             "execution_evidence": empty_execution_evidence(name, body.args)}, status_code=404)
     try:
         return run_tool(name, body.args)
     except KeyError as exc:
-        return JSONResponse({"status": "error", "error": {"code": "missing_argument", "message": _missing_argument_message(name, exc), "recoverable": True}}, status_code=400)
+        return JSONResponse({"status": "error", "error": {"code": "missing_argument", "message": _missing_argument_message(name, exc), "recoverable": True},
+                             "execution_evidence": empty_execution_evidence(name, body.args)}, status_code=400)
     except (FileNotFoundError, PermissionError, ValueError, TypeError) as exc:
-        return JSONResponse({"status": "error", "error": {"code": type(exc).__name__, "message": str(exc), "recoverable": True}}, status_code=400)
+        return JSONResponse({"status": "error", "error": {"code": type(exc).__name__, "message": str(exc), "recoverable": True},
+                             "execution_evidence": empty_execution_evidence(name, body.args)}, status_code=400)
     except ImportError as exc:
-        return JSONResponse({"status": "error", "error": {"code": "dependency_unavailable", "message": f"当前方法的依赖无法载入：{exc}；请改用已安装的方法", "recoverable": True}}, status_code=400)
+        return JSONResponse({"status": "error", "error": {"code": "dependency_unavailable", "message": f"当前方法的依赖无法载入：{exc}；请改用已安装的方法", "recoverable": True},
+                             "execution_evidence": empty_execution_evidence(name, body.args)}, status_code=400)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse(
             {"status": "error", "error": {"code": "internal", "message": f"{type(exc).__name__}: {exc}", "recoverable": False,
-                                          "trace": traceback.format_exc()[-2000:]}},
+                                          "trace": traceback.format_exc()[-2000:]},
+             "execution_evidence": empty_execution_evidence(name, body.args)},
             status_code=500,
         )
 

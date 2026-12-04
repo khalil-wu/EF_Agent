@@ -129,7 +129,8 @@ def _write_result(value):
 def _checkpoint():
     _write_result({"ok": False, "artifacts": api.created, "manifests": list(api.manifests.values()),
                    "workspace_files": list(api.workspace_files.values()),
-                   "source_manifest_ids": sorted(api._manifests), "parent_artifact_ids": sorted(api._parents), "error": None})
+                   "source_manifest_ids": sorted(api._manifests), "parent_artifact_ids": sorted(api._parents),
+                   "observations": api._observations, "sub_evidences": api._sub_evidences, "error": None})
 
 # --------------------------------------------------------------- run
 
@@ -162,12 +163,19 @@ try:
                 tb = traceback.format_exc().splitlines()
                 # drop runner frames, keep the script's
                 keep = [ln for ln in tb if "sandbox_runner.py" not in ln]
-                result["error"] = {"type": type(exc).__name__, "message": str(exc), "traceback": "\n".join(keep[-25:])}
+                msg = str(exc)
+                if isinstance(exc, ValueError) and "values to unpack" in msg and "load_windows" in code:
+                    msg += "（提示：eeg.load_windows(art_id) 返回 4 元组 (wins, data, sr, ch_names)，wins 为窗口字典列表；若只需选通道计算逐窗特征，请直接调用 extract_features(windows_id=..., channels=[...])）"
+                elif isinstance(exc, ValueError) and "Digital filter critical frequencies must be 0 < Wn < 1" in msg:
+                    msg += "（提示：调用 scipy.signal.butter 传入 Hz 频点时必须显式指定 fs=sr，或直接调用内置 preprocess / extract_features）"
+                result["error"] = {"type": type(exc).__name__, "message": msg, "traceback": "\n".join(keep[-25:])}
     result["artifacts"] = api.created
     result["manifests"] = list(api.manifests.values())
     result["workspace_files"] = list(api.workspace_files.values())
     result["source_manifest_ids"] = sorted(api._manifests)
     result["parent_artifact_ids"] = sorted(api._parents)
+    result["observations"] = api._observations
+    result["sub_evidences"] = api._sub_evidences
 except BaseException as exc:  # noqa: BLE001
     result["error"] = {"type": type(exc).__name__, "message": f"runner: {exc}", "traceback": traceback.format_exc()[-2000:]}
 finally:
