@@ -125,9 +125,95 @@ def document_preview(manifest_id: str) -> dict:
     return {"content": text[:limit], "content_truncated": len(text) > limit}
 
 
+KB_READ_CHARS = 7500
+
+
+def _read_knowledge_document(doc_key: str, page: int = 1, offset: int = 0) -> dict | None:
+    """Read a built-in knowledge-base document by doc_id, filename, or chunk_id with bounded pagination."""
+    from ..knowledge import index as knowledge_index
+
+    key = (doc_key or "").strip()
+    if not key:
+        return None
+    idx = knowledge_index()
+    key_low = key.lower()
+    matched = [c for c in idx.chunks if c.doc_id.lower() == key_low]
+    if not matched:
+        matched = [
+            c for c in idx.chunks
+            if Path(c.source).name.lower() == key_low or Path(c.source).stem.lower() == key_low
+        ]
+    if not matched:
+        anchor = next((c for c in idx.chunks if c.chunk_id.lower() == key_low), None)
+        if anchor is not None:
+            matched = [c for c in idx.chunks if c.doc_id == anchor.doc_id]
+    if not matched:
+        return None
+    doc_id = matched[0].doc_id
+    title = matched[0].title
+    eff_offset = max(0, int(offset))
+    if eff_offset == 0 and int(page) > 1:
+        eff_offset = (int(page) - 1) * KB_READ_CHARS
+    total_chars = sum(len(c.text.strip()) for c in matched)
+    cursor = 0
+    budget = KB_READ_CHARS
+    selected_chunks: list[dict] = []
+    next_off = eff_offset
+    for c in matched:
+        body = c.text.strip()
+        clen = len(body)
+        c_end = cursor + clen
+        if c_end <= eff_offset:
+            cursor = c_end
+            continue
+        if budget <= 0:
+            break
+        local_start = max(0, eff_offset - cursor)
+        piece = body[local_start:local_start + budget]
+        if piece:
+            row = {**c.row(1.0), "retrieval_role": "document_read"}
+            if local_start > 0 or len(piece) < clen:
+                row["text"] = piece
+                row["start_offset"] = cursor + local_start
+                row["next_offset"] = cursor + local_start + len(piece)
+            selected_chunks.append(row)
+            budget -= len(piece)
+            next_off = cursor + local_start + len(piece)
+        cursor = c_end
+    has_more = next_off < total_chars
+    total_pages = max(1, (total_chars + KB_READ_CHARS - 1) // KB_READ_CHARS)
+    cur_page = (eff_offset // KB_READ_CHARS) + 1
+    pages = [{
+        "page": cur_page,
+        "chunk_ids": [c["chunk_id"] for c in selected_chunks],
+        "start_offset": eff_offset,
+        "next_offset": next_off,
+        "has_more": has_more,
+        "total_chars": total_chars,
+    }]
+    return {
+        "status": "ok",
+        "doc_id": doc_id,
+        "manifest_id": doc_id,
+        "title": title,
+        "pages": pages,
+        "chunks": selected_chunks,
+        "total_pages": total_pages,
+        "has_more": has_more,
+        "next_offset": next_off,
+        "note": "已读取知识库文档正文（见 chunks，每段含真实 [chunk_id]）；has_more=true 时用 next_offset 继续读取。",
+    }
+
+
 def read_document(manifest_id: str, page: int = 1, limit: int = 3, offset: int = 0,
                   session_id: str | None = None) -> dict:
-    manifest = load_manifest(manifest_id)
+    try:
+        manifest = load_manifest(manifest_id)
+    except FileNotFoundError:
+        kb_doc = _read_knowledge_document(manifest_id, page=page, offset=offset)
+        if kb_doc is not None:
+            return kb_doc
+        raise
     if manifest["modality"] != "document":
         raise ValueError("该附件不是文档")
     if session_id is not None and manifest_id not in committed_documents(session_id):

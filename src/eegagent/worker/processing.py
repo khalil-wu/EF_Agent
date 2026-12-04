@@ -418,7 +418,12 @@ def segment_signal(source_id: str, window_s: float, stride_s: float | None = Non
                        "params": {"source": source_id, "window_s": window_s, "stride_s": stride, "partial": partial, "max_windows": max_windows},
                        "steps": prov + [f"segment_{window_s:g}_{stride:g}"]},
     })
-    return {"status": "ok", "artifact": _public(record), "summary": record["summary"]}
+    return {
+        "status": "ok",
+        "artifact": _public(record),
+        "summary": record["summary"],
+        "next_step_hint": f"已生成窗口表 {art_id}（{len(rows)} 窗）；若需计算频带功率、相对功率、差分熵（DE）、Hjorth、不对称或连接性，请直接调用 extract_features(windows_id='{art_id}', channels=[...], features=[...], custom_bands=..., welch=...)，勿手写 Welch/Butterworth/Hjorth 脚本。",
+    }
 
 
 def load_windows(windows_id: str):

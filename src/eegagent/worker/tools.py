@@ -108,11 +108,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "output_schema": {"type": "object"}, **_RO,
     },
     {
-        "name": "read_document", "version": "1.0",
-        "description": "按页读取已登记的 PDF、Word、Markdown、TXT、JSON 和标签/事件表正文，返回页码及继续读取的 next_offset。查找相关段落先 search_knowledge(scope=session)；长页按 has_more 与 offset 继续。",
+        "name": "read_document", "version": "1.1",
+        "description": "按页读取已登记的上传文档（manifest_id）或内置领域知识库完整文档（doc_id，如 dataset_deap、dataset_amigos、methods_de）。返回正文、chunk_id 与 next_offset；长文按 has_more 与 offset 继续。",
         "input_schema": {"type": "object", "properties": {
-            "manifest_id": {"type": "string"}, "page": {"type": "integer", "default": 1},
-            "limit": {"type": "integer", "default": 3}, "offset": {"type": "integer", "minimum": 0, "default": 0}}, "required": ["manifest_id"]},
+            "manifest_id": {"type": "string", "description": "上传文档 manifest_id 或知识库文档 doc_id"},
+            "doc_id": {"type": "string", "description": "知识库文档 doc_id（与 manifest_id 等价，二选一即可）"},
+            "page": {"type": "integer", "default": 1},
+            "limit": {"type": "integer", "default": 3}, "offset": {"type": "integer", "minimum": 0, "default": 0}}},
         "output_schema": {"type": "object"}, **_RO_PAR,
     },
     # ------------------------------------------------------------ data
@@ -476,7 +478,7 @@ DISPATCH: dict[str, Callable[..., dict]] = {
     "write_file": lambda a, sid: write_file(a.get("workspace_id"), a["path"], a["content"], a.get("overwrite", False)),
     "edit_file": lambda a, sid: edit_file(a.get("workspace_id"), a["path"], a["old_text"], a["new_text"], a.get("replace_all", False)),
     "save_to_workspace": lambda a, sid: save_to_workspace(a.get("workspace_id"), a["artifact_id"], a["path"], a.get("overwrite", False), a.get("format")),
-    "read_document": lambda a, sid: read_document(a["manifest_id"], a.get("page", 1), a.get("limit", 3), a.get("offset", 0), sid),
+    "read_document": lambda a, sid: read_document(a.get("manifest_id") or a.get("doc_id") or "", a.get("page", 1), a.get("limit", 3), a.get("offset", 0), sid),
     "register_attachment": lambda a, sid: register_attachment(a["path"], sid),
     "register_upload": lambda a, sid: _run_upload(a, sid),
     "inspect_record": lambda a, sid: _run_inspect(a),

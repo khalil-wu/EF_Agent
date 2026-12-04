@@ -512,19 +512,54 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 
 func requestMessages(cfg Config, s *Session, system string, resuming bool) []llm.Message {
 	msgs := make([]llm.Message, 0, len(s.Messages)+4)
+	contractCtx := ""
+	if !cfg.DisablePreflightContract {
+		contractCtx = preprocessingContext(s)
+	}
+	if cfg.LeanPrompt {
+		// Preserve canonical OpenAI/ChatML tool-use role sequence (assistant -> tool -> assistant):
+		// fold session/file/runtime/contract context into system instead of appending a synthetic
+		// trailing role="user" message after role="tool", which resets smaller models' turn state.
+		dynCtx := strings.TrimSpace(cfg.FileCtxFn(s) + planContext(s) + contractCtx)
+		sysFull := system
+		if dynCtx != "" {
+			sysFull = system + "\n\n<session_context>\n" + dynCtx + "\n</session_context>"
+		}
+		msgs = append(msgs, llm.Message{Role: "system", Content: sysFull})
+		if len(s.Summaries) > 0 {
+			msgs = append(msgs, llm.Message{Role: "user", Content: "<compaction_summary>\n" + s.Summaries[len(s.Summaries)-1] + "\n</compaction_summary>"})
+		}
+		msgs = append(msgs, s.Messages...)
+		if !isCrossModelVision(cfg) {
+			var imgs []llm.ImageInput
+			for _, manifest := range s.Manifests {
+				if manifest.Modality == "image" && manifest.VisionPath != "" {
+					imgs = append(imgs, llm.ImageInput{Path: manifest.VisionPath, MediaType: manifest.MediaType, Name: manifest.OriginalName})
+				}
+			}
+			if len(imgs) > 4 {
+				imgs = imgs[len(imgs)-4:]
+			}
+			if len(imgs) > 0 {
+				for i := len(msgs) - 1; i >= 0; i-- {
+					if msgs[i].Role == "user" {
+						msgs[i].Images = append(append([]llm.ImageInput(nil), msgs[i].Images...), imgs...)
+						break
+					}
+				}
+			}
+		}
+		if resuming && len(s.Messages) > 0 && s.Messages[len(s.Messages)-1].Role == "assistant" {
+			msgs = append(msgs, llm.Message{Role: "user", Content: "上一次回复中断了。请基于已完成的工具结果继续完成用户请求，不要重复执行已完成的步骤。"})
+		}
+		return msgs
+	}
 	msgs = append(msgs, llm.Message{Role: "system", Content: system})
 	if len(s.Summaries) > 0 {
 		msgs = append(msgs, llm.Message{Role: "user", Content: "<compaction_summary>\n" + s.Summaries[len(s.Summaries)-1] + "\n</compaction_summary>"})
 	}
 	msgs = append(msgs, s.Messages...)
-	contractCtx := ""
-	if !cfg.DisablePreflightContract {
-		contractCtx = preprocessingContext(s)
-	}
-	progressCtx := ""
-	if !cfg.LeanPrompt {
-		progressCtx = publicProgressContext(s)
-	}
+	progressCtx := publicProgressContext(s)
 	latest := llm.Message{Role: "user", Content: "<latest_context>\n内部参考：当前工作区协议、文件与产物状态。继续处理最近的用户请求，按对话表达规则组织回复。\n" + cfg.FileCtxFn(s) + planContext(s) + contractCtx + progressCtx + "\n</latest_context>"}
 	if !isCrossModelVision(cfg) {
 		var imgs []llm.ImageInput
