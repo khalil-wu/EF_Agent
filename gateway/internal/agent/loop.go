@@ -610,6 +610,37 @@ func (s *Session) recordUsage(turn int, kind string, started time.Time, usage *l
 	s.Usage = append(s.Usage, row)
 }
 
+func stuckRepeatedFailureTools(s *Session) map[string]bool {
+	if s == nil {
+		return nil
+	}
+	var stuckName string
+	streak := 0
+	for i := len(s.Messages) - 1; i >= s.runStart; i-- {
+		m := s.Messages[i]
+		if m.Role == "assistant" {
+			continue
+		}
+		if m.Role != "tool" {
+			break
+		}
+		if !strings.Contains(m.Content, `"code":"repeated_failure"`) {
+			break
+		}
+		if stuckName == "" {
+			stuckName = m.Name
+		}
+		if m.Name != stuckName {
+			break
+		}
+		streak++
+	}
+	if streak >= 3 && stuckName != "" {
+		return map[string]bool{stuckName: true}
+	}
+	return nil
+}
+
 func visibleToolSpecs(cfg Config, s *Session) []llm.ToolSpec {
 	active := s.ActiveSkill
 	if len(cfg.Skills) == 0 {
@@ -621,8 +652,9 @@ func visibleToolSpecs(cfg Config, s *Session) []llm.ToolSpec {
 	if cfg.HiddenTools != nil {
 		hidden = cfg.HiddenTools(s)
 	}
+	stuck := stuckRepeatedFailureTools(s)
 	for _, n := range names {
-		if hidden[n] {
+		if hidden[n] || stuck[n] {
 			continue
 		}
 		if s.WorkspaceID == "" && eeg.RequiresAttachedWorkspace(n) {

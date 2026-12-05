@@ -306,6 +306,10 @@ func budgetToolResult(result json.RawMessage, limit int) json.RawMessage {
 		minimum = oneRowBody()
 	}
 	if len(minimum) > limit {
+		if rawRQ, hasRQ := keep["range_quality"]; hasRQ && len(rawRQ) > 3000 {
+			keep["range_quality"] = compactQualityForBudget(rawRQ)
+			minimum = oneRowBody()
+		}
 		if rawMan, hasMan := keep["manifest"]; hasMan {
 			_, hasRangeQuality := keep["range_quality"]
 			keep["manifest"] = compactManifestForBudget(rawMan, hasRangeQuality)
@@ -355,10 +359,33 @@ func compactManifestForBudget(raw json.RawMessage, supersedeInitialQuality bool)
 	}
 	if supersedeInitialQuality {
 		compact["quality"] = json.RawMessage(`{"scope":"initial_sample","superseded_by":"range_quality"}`)
-	} else if q, ok := m["quality"]; ok && len(q) < 2000 {
-		compact[kQualityKey] = q
+	} else if q, ok := m["quality"]; ok {
+		compact[kQualityKey] = compactQualityForBudget(q)
 	}
 	out, err := json.Marshal(compact)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func compactQualityForBudget(raw json.RawMessage) json.RawMessage {
+	if len(raw) < 2000 {
+		return raw
+	}
+	var q map[string]json.RawMessage
+	if json.Unmarshal(raw, &q) != nil || q == nil {
+		return raw
+	}
+	if chRaw, hasCh := q["channels"]; hasCh {
+		var chList []json.RawMessage
+		if json.Unmarshal(chRaw, &chList) == nil {
+			q["channels_count"], _ = json.Marshal(len(chList))
+		}
+		delete(q, "channels")
+		q["channels_omitted_note"], _ = json.Marshal("逐通道长表已省略；汇总结果保留在 flat_channels、top_line_noise_channels、line_noise_ratio 与时间范围字段中，需要明细可用 read_artifact(artifact_id=manifest_id, part='quality') 分页读取。")
+	}
+	out, err := json.Marshal(q)
 	if err != nil {
 		return raw
 	}

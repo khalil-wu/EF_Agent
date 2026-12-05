@@ -959,9 +959,26 @@ def _write_edf(path, data: np.ndarray, sr: float, names: list[str], unit: str) -
 # ================================================================ read_artifact
 
 def read_artifact(artifact_id: str, part: str = "summary", start: int = 0, limit: int = 20, channel: str | None = None) -> dict:
-    rec = load_artifact(artifact_id)
     limit = max(1, min(int(limit), 200))
     start = max(0, int(start))
+    try:
+        rec = load_artifact(artifact_id)
+    except FileNotFoundError:
+        try:
+            manifest = load_manifest(artifact_id)
+        except FileNotFoundError:
+            raise
+        if part == "segments":
+            segs = manifest.get("segments") or []
+            return {"status": "ok", "manifest_id": artifact_id, "part": "segments", "start": start,
+                    "total": len(segs), "rows": segs[start:start + limit]}
+        if part in ("quality", "channels") and isinstance(manifest.get("quality"), dict):
+            q = dict(manifest["quality"])
+            rows = q.pop("channels", None) or []
+            return {"status": "ok", "manifest_id": artifact_id, "part": "quality", "quality": q,
+                    "start": start, "total": len(rows), "rows": rows[start:start + limit]}
+        return {"status": "ok", "manifest_id": artifact_id, "manifest": manifest,
+                "note": "已读取已登记记录（manifest）元数据与质量摘要。"}
     if part == "summary":
         return {"status": "ok", "artifact": _public(rec)}
     public = _public(rec)
