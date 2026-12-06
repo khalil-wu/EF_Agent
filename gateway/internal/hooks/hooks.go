@@ -51,6 +51,13 @@ func BuildWithOptions(all map[string]contracts.ToolDefinition, storageDir string
 				return call, nil
 			}
 			if call.Name != "preprocess" {
+				if call.Name == "update_record_metadata" {
+					sanitized, err := eeg.SanitizeUpdateMetadataArgs(call.Args)
+					if err != nil {
+						return call, err
+					}
+					call.Args = sanitized
+				}
 				return fillRecordID(all, s, call)
 			}
 			prepared, err := groundPreprocessOrder(s, call)
@@ -134,6 +141,9 @@ func BuildWithOptions(all map[string]contracts.ToolDefinition, storageDir string
 				}
 			}
 			if !opts.DisablePreflightContract {
+				if blocked, reason := eeg.CheckManifestArtifactMismatch(all, c.Name, c.Args); blocked {
+					return true, reason
+				}
 				if c.Name == "preprocess" {
 					if reason := checkPreprocessSource(storageDir, s, c); reason != "" {
 						return true, reason

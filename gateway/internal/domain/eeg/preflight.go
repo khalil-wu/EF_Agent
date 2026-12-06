@@ -37,6 +37,7 @@ var (
 	}
 	preprocessManifestID = regexp.MustCompile(`^sig_[0-9a-f]{6,}$`)
 	provBandpassStepRe   = regexp.MustCompile(`^bandpass_([0-9]+(?:\.[0-9]+)?)_([0-9]+(?:\.[0-9]+)?)(?:_fir)?$`)
+	provNotchStepRe      = regexp.MustCompile(`^notch_([0-9]+(?:\.[0-9]+)?)(?:_.*)?$`)
 )
 
 // FillRecordIDAndSanitize fills unambiguous manifest_id defaults and strips unfounded dataset presets.
@@ -604,4 +605,99 @@ func toFloat(v any) (float64, bool) {
 		return float64(n), true
 	}
 	return 0, false
+}
+
+func extractNotchFreqs(r *artifacts.Record) []float64 {
+	if r == nil {
+		return nil
+	}
+	var out []float64
+	seen := map[float64]bool{}
+	add := func(f float64) {
+		if f > 0 && !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	var sum struct {
+		Settings []map[string]any `json:"processing_settings"`
+	}
+	if json.Unmarshal(r.Summary, &sum) == nil {
+		for _, st := range sum.Settings {
+			if op, _ := st["op"].(string); op == "notch" {
+				if f, ok := toFloat(st["freq_hz"]); ok {
+					add(f)
+				} else if f, ok := toFloat(st["freq"]); ok {
+					add(f)
+				}
+			}
+		}
+	}
+	for _, st := range r.Provenance.Steps {
+		if m := provNotchStepRe.FindStringSubmatch(st); len(m) == 2 {
+			if f, err := strconv.ParseFloat(m[1], 64); err == nil {
+				add(f)
+			}
+		}
+	}
+	return out
+}
+
+// SanitizeUpdateMetadataArgs normalizes non-contract string preprocessing values on update_record_metadata.
+func SanitizeUpdateMetadataArgs(rawArgs json.RawMessage) (json.RawMessage, error) {
+	var args map[string]json.RawMessage
+	if json.Unmarshal(rawArgs, &args) != nil || len(args) == 0 {
+		return rawArgs, nil
+	}
+	rawPrep, exists := args["preprocessing"]
+	if !exists || len(rawPrep) == 0 || strings.TrimSpace(string(rawPrep)) == "null" {
+		return rawArgs, nil
+	}
+	var s string
+	if err := json.Unmarshal(rawPrep, &s); err != nil {
+		return rawArgs, nil
+	}
+	norm := strings.ToLower(strings.TrimSpace(s))
+	switch norm {
+	case "deap_official_preprocessed", "eav_raw":
+		return rawArgs, nil
+	case "", "unknown", "null":
+		delete(args, "preprocessing")
+		out, _ := json.Marshal(args)
+		return out, nil
+	case "raw", "none", "unprocessed", "original", "raw_eeg":
+		args["preprocessing"] = json.RawMessage(`{"stage":"raw_unprocessed"}`)
+		out, _ := json.Marshal(args)
+		return out, nil
+	default:
+		return rawArgs, fmt.Errorf(`update_record_metadata 的 preprocessing 仅接受已知契约名（deap_official_preprocessed / eav_raw）或 JSON 对象（如 {"bandpass_hz":[0.5,45],"notch_hz":50}），请勿传自由文本`)
+	}
+}
+
+// CheckManifestArtifactMismatch blocks raw-manifest tools from being mistakenly invoked with an art_ artifact ID.
+func CheckManifestArtifactMismatch(defs map[string]contracts.ToolDefinition, toolName string, rawArgs json.RawMessage) (bool, string) {
+	def, ok := defs[toolName]
+	if !ok {
+		return false, ""
+	}
+	var schema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if json.Unmarshal(def.InputSchema, &schema) != nil || schema.Properties["manifest_id"] == nil {
+		return false, ""
+	}
+	if schema.Properties["source_id"] != nil || schema.Properties["artifact_id"] != nil {
+		return false, ""
+	}
+	var args struct {
+		ManifestID string `json:"manifest_id"`
+	}
+	if json.Unmarshal(rawArgs, &args) != nil {
+		return false, ""
+	}
+	id := strings.TrimSpace(args.ManifestID)
+	if strings.HasPrefix(id, "art_") {
+		return true, fmt.Sprintf("参数 manifest_id=%s 为处理产物（art_），但 %s 仅接受原始记录（sig_）；分析处理后信号请改用 segment_signal → extract_features 或 run_python(eeg.load_signal)。", id, toolName)
+	}
+	return false, ""
 }

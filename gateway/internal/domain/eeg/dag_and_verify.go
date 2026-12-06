@@ -181,6 +181,17 @@ func AfterPreprocess(storage string, manifests []*contracts.Manifest, state *Pre
 	if err != nil {
 		fields["status"] = "error"
 		fields["error"] = map[string]any{"code": "preprocess_contract_mismatch", "message": err.Error(), "recoverable": true}
+	} else if rec, loadErr := artifacts.Load(storage, out.Artifact.ID); loadErr == nil {
+		var warnings []string
+		for _, f := range extractNotchFreqs(rec) {
+			warnings = append(warnings, fmt.Sprintf("已执行 %.4g Hz 陷波滤波，该频点附近原始信号能量已被不可逆衰减；若下游问题要求仅基于此陷波后信号评估原始 %.4g Hz 工频/窄带污染强弱，属于物理不可观测矛盾，应明确指出无法从已陷波信号评估原始工频强度，不得将陷波后的近零残余解读为原始信号无干扰。", f, f))
+		}
+		if len(warnings) > 0 {
+			pv, _ := fields["preprocess_verification"].(map[string]any)
+			if pv != nil {
+				pv["spectral_integrity_warnings"] = warnings
+			}
+		}
 	}
 	body, _ := json.Marshal(fields)
 	return body, err != nil

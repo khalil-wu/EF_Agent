@@ -120,7 +120,7 @@ const LeanReplyFormat = `先给结论与关键数值/范围，再用真实产物
 
 const LeanRules = `- 直接动手执行：需工具计算或查资料时当轮直接发出 tool_calls，不发空头计划，不编造缺失元数据、数值、文件名或引用编号。
 - 知识与规范核查：若上下文含 <knowledge> 局部预检片段但问题涉及多文档、完整参数表或片段未明示的细节，必须先调用 read_document(doc_id=...) 或 search_knowledge 读完完整原文再作答。
-- 严格遵守 <file_context> 事实与 hazard 红线：外周非 EEG 通道禁入 CAR 或 EEG 均值；尊重已做的带通滤波与基线时间偏移（已滤除频带不可恢复，须说明不可行）；物理单位未知时如实标注；单次 FAA = ln(P_F4) − ln(P_F3) 仅反映额叶 alpha 不对称，严禁直接断言确定性离散情绪。
+- 严格遵守 <file_context> 事实与 hazard 红线：外周非 EEG 通道禁入 CAR 或 EEG 均值；尊重已做的带通滤波与基线时间偏移（已滤除频带不可恢复，须说明不可行）；物理单位未知时如实标注；单次 FAA = ln(P_F4) − ln(P_F3) 仅反映额叶 alpha 不对称，严禁直接断言确定性离散情绪；请求的文件、目标通道或时间段不存在/越界时，直接在最终回复中报告缺失事实与实测可用信息（勿调用 request_user_input 阻塞等待），严禁用邻近通道或擅自改写时段替代并外推缺失目标的结论。
 - 确定性工具优先、白盒脚本用于聚合与扩展：
   1) 全段信号质量/平直通道/50Hz 工频排查：直接调 inspect_record(manifest_id, quality_scope="full", eeg_only=true)。
   2) 标准预处理（选 EEG/选通道/crop 截取/去基线/CAR/陷波/带通/重采样）：直接调 preprocess，严格按用户给定步骤、顺序与算法执行，不擅自增删操作（user_quote 原样引用要求，full_record 必填，FIR 不传阶数）。

@@ -20,9 +20,11 @@ var (
 
 	standaloneCAR           = regexp.MustCompile(`(?i)\bcar\b`)
 	clauseSplitRe           = regexp.MustCompile(`[，,。；;.!?\n]+`)
-	explicitElectrodePickRe = regexp.MustCompile(`(?i)(?:保留|选择|选出|选取|提取|输出|仅|只|pick|select|keep|retain)[^，,。；;\n]{0,32}\b(?:fp[12z]|af[3478z]|f[1-8z]|ft[7-9]|ft10|fc[1-6z]|c[1-6z]|cp[1-6z]|tp[7-9]|tp10|p[1-8z]|po[3478z]|o[12z]|t[3-8]|cz|pz|fz|oz|iz|m[12]|a[12])\b`)
+	explicitElectrodePickRe = regexp.MustCompile(`(?i)(?:保留|选择|选出|选取|提取|输出|仅|只|仅用|只用|pick|select|keep|retain|use only|restrict|limit to)[^，,。；;\n]{0,32}\b(?:fp[12z]|af[3478z]|f[1-8z]|ft[7-9]|ft10|fc[1-6z]|c[1-6z]|cp[1-6z]|tp[7-9]|tp10|p[1-8z]|po[3478z]|o[12z]|t[3-8]|cz|pz|fz|oz|iz|m[12]|a[12])\b`)
 	mainsFreqNotchRe        = regexp.MustCompile(`(?i)(?:^|[^0-9.\-–—~至到])\b(?:50|60)(?:\.0+)?\s*hz\b`)
-	cropRangeRe             = regexp.MustCompile(`(?i)\b\d+(?:\.\d+)?\s*(?:[-–—~]|至|到|to)\s*\d+(?:\.\d+)?\s*(?:s|sec|seconds|秒)\b`)
+	cropRangeRe             = regexp.MustCompile(`(?i)\b\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds|秒)?\s*(?:[-–—~]|至|到|to)\s*\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds|秒)\b`)
+	cropBetweenRangeRe      = regexp.MustCompile(`(?i)\b(?:from|between)\s+\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds)?\s*(?:to|and)\s*\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds)\b`)
+	cropRelativeDurationRe  = regexp.MustCompile(`(?i)(?:\b(?:first|initial|last|final|leading|trailing|beginning|opening)\s+\d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds|min|mins|minute|minutes)\b|(?:前|后|最初|最后|开头|末尾)\s*\d+(?:\.\d+)?\s*(?:秒|分钟))`)
 )
 
 var clauseNegations = []string{
@@ -313,7 +315,8 @@ func HasPositiveOperationEvidence(request string, op string, manifests []*contra
 		}
 		switch op {
 		case "crop":
-			if containsAny(clause, "裁剪", "截取", "切取", "片段", "时段", "区间", "crop", "trim", "slice") || cropRangeRe.MatchString(clause) {
+			if containsAny(clause, "裁剪", "截取", "切取", "片段", "时段", "区间", "crop", "trim", "slice") ||
+				cropRangeRe.MatchString(clause) || cropBetweenRangeRe.MatchString(clause) || cropRelativeDurationRe.MatchString(clause) {
 				return true
 			}
 		case "notch":
@@ -342,14 +345,14 @@ func HasPositiveOperationEvidence(request string, op string, manifests []*contra
 				return true
 			}
 		case "rereference":
-			if containsAny(clause, "参考", "reference", "mastoid", "乳突") || standaloneCAR.MatchString(clause) {
+			if containsAny(clause, "参考", "reference", "mastoid", "乳突", "re-ref", "average ref", "avg ref") || standaloneCAR.MatchString(clause) {
 				return true
 			}
 		case "pick_channels":
 			if containsAny(clause, keepAllChannelsWording...) {
 				continue
 			}
-			hasPickVerb := containsAny(clause, "保留", "选择", "选出", "选取", "提取", "仅", "只", "指定", "输出", "pick", "select", "keep", "retain")
+			hasPickVerb := containsAny(clause, "保留", "选择", "选出", "选取", "提取", "仅", "只", "指定", "输出", "仅用", "只用", "pick", "select", "keep", "retain", "use only", "restrict", "limit to")
 			if hasPickVerb && clauseMentionsManifestChannel(clause, manifests) {
 				return true
 			}
