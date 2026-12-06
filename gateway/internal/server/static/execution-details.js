@@ -37,7 +37,7 @@ const ExecutionDetails=(()=>{
     const input=[],method=[];
     const add=(rows,label,value)=>{if(present(value))rows.push([label,value])};
     add(input,'文件',args.path||manifest?.original_name||manifest?.source_path);
-    if(name!=='workspace_quality'&&manifest){
+    if(name!=='workspace_quality'&&name!=='update_record_metadata'&&manifest){
       if(present(manifest.trial_index))add(input,'试次','第 '+(manifest.trial_index+1)+(manifest.trial_count?' / '+manifest.trial_count:'')+' 个试次'+(manifest.trial_selection==='default_first'?'（仅默认首试次）':''));
       else if(manifest.trial_count>1)add(input,'试次范围','记录含 '+manifest.trial_count+' 个试次；本步骤未给出所选试次');
       add(input,'输入采样率',hz(manifest.sample_rate_hz));
@@ -47,7 +47,16 @@ const ExecutionDetails=(()=>{
     add(input,'分析时间范围',range(actualRange)||(present(args.start_s)&&present(args.end_s)?args.start_s+'–'+args.end_s+' s':present(args.start_s)?'从 '+seconds(args.start_s):present(args.end_s)?'至 '+seconds(args.end_s):''));
     add(input,'通道范围',args.channels?.join('、'));
     switch(name){
-      case 'list_files':add(input,'目录',args.root);add(input,'文件筛选',args.pattern);add(input,'文件类型',({eeg:'EEG',video:'视频',any:'全部',all:'全部'})[args.kind]);break;
+      case 'list_files':{
+        add(input,'目录',args.root);
+        add(input,'文件筛选',args.pattern);
+        if(!Array.isArray(result.files))add(input,'文件类型',({eeg:'EEG',video:'视频',any:'全部',all:'全部'})[args.kind]);
+        if(Array.isArray(result.files)){
+          const total=Number.isFinite(result.total)?result.total:result.files.length;
+          add(method,'命中数量',total>0?(result.truncated?`共 ${total} 个文件（显示前 ${result.files.length} 个）`:`${total} 个文件`):'未找到匹配文件');
+        }
+        break;
+      }
       case 'read_file':if(present(result.start_line))add(input,'读取范围','第 '+result.start_line+'–'+result.end_line+' 行');else if(present(args.offset))add(input,'起始行',args.offset);break;
       case 'read_document':add(input,'起始页',args.page);add(input,'页数上限',args.limit);break;
       case 'workspace_files':add(input,'文件范围',args.paths?.join('、'));add(input,'目标位置',args.destination);break;
@@ -89,19 +98,47 @@ const ExecutionDetails=(()=>{
         add(method,'视频用途',({face:'面部录像',stimulus:'刺激材料',unknown:'尚未确认'})[args.video_role]);add(method,'同步偏移',seconds(args.sync_offset_s));break;
       case 'plot':add(method,'图表类型',({raw:'EEG 波形',psd:'功率谱',bandpower_timeline:'频带功率趋势',timeline:'时间趋势'})[args.kind]||args.kind);add(method,'频带',args.band);break;
       case 'export':add(method,'导出格式',args.kind?.toUpperCase());break;
+      case 'update_record_metadata':{
+        add(method,'采样率',hz(args.sample_rate_hz));
+        add(method,'物理单位',({dataset_native:'原始数值',unknown:'未指定',uV:'µV',V:'V',mV:'mV'})[args.unit]||args.unit);
+        add(method,'参考电极',args.reference);
+        add(method,'数据集',args.dataset);
+        if(Array.isArray(args.channel_names)&&args.channel_names.length)add(method,'通道顺序',args.channel_names.slice(0,8).join('、')+(args.channel_names.length>8?' 等 '+args.channel_names.length+' 道':''));
+        if(args.preprocessing)add(method,'既有处理',typeof args.preprocessing==='string'?args.preprocessing:JSON.stringify(args.preprocessing));
+        add(method,'视频用途',({face:'被试面部录像',stimulus:'刺激材料',unknown:'未指定'})[args.video_role]||args.video_role);
+        add(method,'同步偏移',seconds(args.sync_offset_s));
+        break;
+      }
+      case 'detect_transients':add(method,'检测类型',args.kind||summary.kind);add(method,'检出候选',summary.count??summary.n_events);break;
+      case 'save_emotion_assessment':add(method,'评估状态',({unassessed:'仅测量审阅',hypothesis:'特征候选假设'})[args.assessment_status||summary.assessment_status]);add(method,'标签',args.label||summary.label);break;
+      case 'search_knowledge':add(input,'检索关键词',args.query);add(method,'命中摘录',Array.isArray(result.chunks)?result.chunks.length+' 条':'');add(method,'知识关系',Array.isArray(result.facts)&&result.facts.length?result.facts.length+' 条':'');break;
+      case 'knowledge_graph':add(input,'查询实体',args.entity||joined([args.path_from,args.path_to]));add(method,'命中关系',Array.isArray(result.facts)?result.facts.length+' 条':'');break;
     }
     let html=rowsSection('输入与范围',input);
     const steps=name==='preprocess'?(summary.processing_settings||args.steps||[]).map(stepText).filter(Boolean):[];
-    const methodBody=(steps.length?'<ol class="execution-steps">'+steps.map(step=>'<li>'+escape(step)+'</li>').join('')+'</ol>':'')+(method.length?values(method):'');
-    html+=section('分析方法',methodBody);
+    const listedFiles=name==='list_files'&&Array.isArray(result.files)?result.files.slice(0,20).map(item=>{
+      if(typeof item==='string')return item;
+      const label=item?.name||(item?.path?String(item.path).split(/[\\/]/).at(-1):'');
+      if(!label)return '';
+      const size=Number.isFinite(item?.size_mb)?` (${item.size_mb} MB)`:'';
+      return label+size;
+    }).filter(Boolean):[];
+    const methodBody=(steps.length?'<ol class="execution-steps">'+steps.map(step=>'<li>'+escape(step)+'</li>').join('')+'</ol>':'')+(method.length?values(method):'')+(listedFiles.length?'<ol class="execution-steps">'+listedFiles.map(file=>'<li>'+escape(file)+'</li>').join('')+'</ol>':'');
+    const methodTitle=name==='update_record_metadata'?'已登记参数':name==='search_knowledge'||name==='knowledge_graph'?'检索结果':name==='list_files'?'查找结果':'分析方法';
+    html+=section(methodTitle,methodBody);
     const outputButtons=outputRecords.map(record=>{const kind=record.media_type==='text/x-python'||record.summary?.format==='py'?'复现脚本':kinds[record.kind]||record.kind||'分析产物';return '<button type="button" class="execution-output" data-execution-artifact="'+escape(record.artifact_id)+'"><span>'+escape(record.summary?.title||kind)+'</span><small>'+escape(kind)+'</small></button>'});
     const files=new Map();
     for(const file of [result.workspace_file,...(result.workspace_files||[])])if(file?.workspace_id&&file.path)files.set(file.workspace_id+':'+file.path,file);
     for(const file of files.values())outputButtons.push('<button type="button" class="execution-output" data-execution-workspace="'+escape(file.workspace_id)+'" data-execution-path="'+escape(file.path)+'" data-execution-kind="'+escape(file.kind||'file')+'"><span>'+escape(file.name||file.path.split(/[\\/]/).at(-1))+'</span><small>'+escape(file.path)+'</small></button>');
     html+=section('实际产物',outputButtons.length?'<div class="execution-outputs">'+outputButtons.join('')+'</div>':'');
     const code=name==='run_python'?args.code:name==='write_file'&&args.path?.endsWith('.py')?args.content:name==='read_file'&&args.path?.endsWith('.py')?result.content:'';
-    if(name==='run_python'&&result.code_path)html+=rowsSection('执行脚本',[['脚本路径',result.code_path]]);
-    if(code)html+='<details class="execution-code"><summary>查看执行脚本</summary><pre><code>'+escape(code)+'</code></pre></details>';
+    if(code)html+='<section class="execution-section execution-code"><h4>'+(name==='run_python'?'执行的脚本':'文件内容')+'</h4><pre><code>'+escape(code)+'</code></pre></section>';
+    if(name==='run_python'){
+      const lines=String(result.stdout||'').replace(/\s+$/,'').split('\n'),shown=lines.slice(-80).join('\n');
+      if(shown)html+='<section class="execution-section execution-code execution-output-text"><h4>运行输出'+(lines.length>80?'（最后 80 行）':'')+'</h4><pre><code>'+escape(shown)+'</code></pre></section>';
+      const failure=result.error&&(result.error.traceback||result.error.message);
+      if(failure)html+='<section class="execution-section execution-code execution-failure"><h4>报错</h4><pre><code>'+escape(String(failure).split('\n').slice(-40).join('\n'))+'</code></pre></section>';
+    }
     return html;
   }
   return {render};

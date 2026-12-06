@@ -2,8 +2,8 @@ import React,{createContext,memo,useCallback,useContext,useEffect,useLayoutEffec
 import {createRoot} from 'react-dom/client';
 import Markdown,{type Components} from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import {resultItems,resultSummary,resultDescription,resultFormat,workspaceDeliveries,workspaceSummary} from './result-catalog';
-export {resultItems,resultSummary,resultTitle,resultDescription,resultFormat,isProcessResult,workspaceDeliveries,workspaceSummary,resultGroupTitle} from './result-catalog';
+import {resultItems,resultSummary,resultDescription,resultFormat,resultKindLabel,workspaceDeliveries,workspaceSummary} from './result-catalog';
+export {resultItems,resultSummary,resultTitle,resultDescription,resultFormat,resultCategory,savedFileCategory,resultKindLabel,isCodeArtifact,isProcessResult,workspaceDeliveries,workspaceSummary,resultGroupTitle} from './result-catalog';
 import {createTranscriptStore,REASONING_PREVIEW_MS,type Message,type Tool,type Turn,type User,type FileReference} from './transcript-store';
 
 declare const IconSystem:{svg(name:string):string};
@@ -12,7 +12,7 @@ export type Options={
   sourceTitle:(source:any)=>string;sourceLocation:(source:any)=>string;references:(text:string)=>string[];
   artifactTitle:(artifact:any)=>string;toolLabel:(name:string)=>string;formatArgs:(name:string,args:any)=>string;
   toolSummary:(name:string,result:any)=>string;toolVisible:(name:string)=>boolean;
-  openResults:(turnId:string)=>void;openArtifact:(id:string)=>void;openAttachment:(id:string)=>void;openReference:(reference:FileReference)=>void;openTrace:(toolId?:string)=>void;copy:(text:string)=>void;retry:()=>void;changed:()=>void;
+  openResults:(turnId:string)=>void;openArtifact:(id:string)=>void;openAttachment:(id:string)=>void;openReference:(reference:FileReference)=>void;openTrace:(toolId?:string)=>void;toolDetail?:(tool:Tool)=>string;copy:(text:string)=>void;retry:()=>void;changed:()=>void;
 };
 const Icon=memo(({name}:{name:string})=><span className="ms" aria-hidden="true" dangerouslySetInnerHTML={{__html:IconSystem.svg(name)}}/>);
 
@@ -44,7 +44,12 @@ function prepareMarkdown(text:string,numbers:Map<string,number>,options:Options)
 const MarkdownContext=createContext<{options:Options;numbers:Map<string,number>}>(null!);
 const CodeBlock=memo(function CodeBlock({children}:{children?:React.ReactNode}){
   const [copied,setCopied]=useState(false),pre=useRef<HTMLPreElement>(null);
-  return <div className="code-block"><button type="button" className="code-copy icon-btn" title="复制代码" aria-label="复制代码" onClick={()=>{navigator.clipboard.writeText(pre.current?.textContent||'').then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500)}).catch(()=>{})}}><Icon name={copied?'check':'content_copy'}/></button><pre ref={pre}>{children}</pre></div>;
+  const lang=React.isValidElement(children)?String((children.props as any)?.className||'').match(/language-([a-z0-9_+-]+)/i)?.[1]||'':'';
+  return <div className={'code-block'+(lang?' has-lang':'')}>
+    {lang&&<div className="code-header"><span className="code-lang">{lang}</span></div>}
+    <button type="button" className="code-copy icon-btn" title="复制代码" aria-label="复制代码" onClick={()=>{navigator.clipboard.writeText(pre.current?.textContent||'').then(()=>{setCopied(true);setTimeout(()=>setCopied(false),1500)}).catch(()=>{})}}><Icon name={copied?'check':'content_copy'}/></button>
+    <pre ref={pre}>{children}</pre>
+  </div>;
 });
 const markdownComponents:Components={
       pre({children}){return <CodeBlock>{children}</CodeBlock>},
@@ -63,6 +68,7 @@ const StreamingText=memo(function StreamingText({message,options,numbers,metadat
     <MarkdownContext.Provider value={context}><Markdown remarkPlugins={markdownPlugins} urlTransform={outputURL} components={markdownComponents}>{prepareMarkdown(message.text,numbers,options)}</Markdown></MarkdownContext.Provider>
   </div>;
 });
+const ToolDetail=memo(({html}:{html:string})=>html?<div className="step-inline-detail" dangerouslySetInnerHTML={{__html:html}}/>:null);
 const toolErrorText=(tool:Tool)=>tool.result.error.code==='bad_args'?'调用参数格式有误，本次未执行。':tool.result.error.message;
 const ToolRow=memo(function ToolRow({tool,options,compact=false,showProgress=false}:{tool:Tool;options:Options;compact?:boolean;showProgress?:boolean}){
   const active=tool.status==='running'||tool.status==='preparing';
@@ -70,9 +76,10 @@ const ToolRow=memo(function ToolRow({tool,options,compact=false,showProgress=fal
   const rejected=tool.status==='error'&&tool.result.error.code==='bad_args';
   const result=tool.status==='error'?toolErrorText(tool):tool.status==='done'?options.toolSummary(tool.name,tool.result):'';
   const status=rejected?'未执行':{preparing:'准备中',running:'进行中',done:'完成',error:'未完成',interrupted:'已中断'}[tool.status];
-  const progress=showProgress?tool.progress:undefined;
-  return <div className={'step '+(active?(progress?.length?'working':'run'):tool.status==='error'?'err':'done')+(compact?' compact':'')} data-tool-id={tool.id} data-status={tool.status}>
-    {!compact&&<Icon name={progress?.length?toolIcon(tool.name):active?'progress_activity':tool.status==='error'?'error':tool.status==='interrupted'?'stop':'check'}/>}<div className="step-copy">{!compact&&<div className="step-heading"><span className="name">{options.toolLabel(tool.name)}</span><span className="step-status">{status}</span></div>}{compact&&active&&!progress?.length&&<div className="step-inline-status"><Icon name="progress_activity"/>{status}</div>}{args&&!progress?.length&&<div className="txt">{args}</div>}{progress?.length&&<div className="remote-progress" aria-label={tool.name==='run_python'?'脚本执行阶段':'执行阶段'}>{progress.map((stage,index)=>{const current=index===progress.length-1&&tool.status!=='done';return <div key={stage.stage} className={'remote-stage'+(current?' current':'')+(current&&tool.status==='running'?' active':'')}><Icon name={current?tool.status==='error'?'error':tool.status==='interrupted'?'stop':'progress_activity':'check'}/><span>{stage.label}{stage.detail&&<small>{stage.detail}</small>}</span></div>})}</div>}{result&&result!==args&&<div className="step-result">{result}</div>}</div>
+  const progress=showProgress&&tool.progress?.length?tool.progress:undefined;
+  const detail=showProgress&&!active&&options.toolDetail?options.toolDetail(tool):'';
+  return <div className={'step '+(active?(progress?'working':'run'):tool.status==='error'?'err':'done')+(compact?' compact':'')} data-tool-id={tool.id} data-status={tool.status}>
+    {!compact&&<Icon name={progress?toolIcon(tool.name):active?'progress_activity':tool.status==='error'?'error':tool.status==='interrupted'?'stop':'check'}/>}<div className="step-copy">{!compact&&<div className="step-heading"><span className="name">{options.toolLabel(tool.name)}</span><span className="step-status">{status}</span></div>}{compact&&active&&!progress?.length&&<div className="step-inline-status"><Icon name="progress_activity"/>{status}</div>}{args&&!progress&&!detail&&<div className="txt">{args}</div>}{progress&&<div className="remote-progress" aria-label={tool.name==='run_python'?'脚本执行阶段':'执行阶段'}>{progress.map((stage,index)=>{const current=index===progress.length-1&&tool.status!=='done';return <div key={stage.stage} className={'remote-stage'+(current?' current':'')+(current&&tool.status==='running'?' active':'')}><Icon name={current?tool.status==='error'?'error':tool.status==='interrupted'?'stop':'progress_activity':'check'}/><span>{stage.label}{stage.detail&&<small>{stage.detail}</small>}</span></div>})}</div>}{result&&result!==args&&(!detail||tool.status==='error')&&<div className="step-result">{result}</div>}{detail&&<ToolDetail html={detail}/>}</div>
     <button className="step-detail icon-btn" aria-label={`查看${options.toolLabel(tool.name)}的执行详情`} title="查看执行详情" onClick={()=>options.openTrace(tool.id)}><Icon name="arrow_right_alt"/></button>
   </div>;
 });
@@ -89,21 +96,35 @@ function groupEntries(entries:Turn['entries'],options:Options){
   }
   return groups;
 }
-const toolIcon=(name:string)=>({list_files:'folder_open',read_file:'description',write_file:'description',edit_file:'description',save_to_workspace:'folder_open',read_document:'menu_book',read_artifact:'description',inspect_record:'troubleshoot',inspect_image:'image',search_knowledge:'search',knowledge_graph:'hub',plot:'show_chart',export:'download',run_python:'terminal',route_model:'hub',list_models:'hub',check_model_compat:'rule'}[name]||'waves');
-const OperationGroup=memo(function OperationGroup({group,options,engage,startedAt}:{group:ToolGroup;options:Options;engage:()=>void;startedAt?:number}){
+const artifactIcon=(item:any)=>{
+  const fmt=String(item.summary?.format||'').toLowerCase(),media=String(item.media_type||'');
+  if(media==='text/x-python'||fmt==='py'||/\.py$/i.test(item.uri||''))return {icon:'code',tone:'code'};
+  if(item.kind==='plot')return {icon:'show_chart',tone:'plot'};
+  if(item.kind==='report')return {icon:'description',tone:'doc'};
+  if(item.kind==='normalized_signal')return {icon:'waves',tone:'signal'};
+  if(item.kind==='prediction'||item.kind==='emotion_assessment')return {icon:'insights',tone:'model'};
+  if(item.kind==='table'){
+    const binary=fmt&&!['csv','tsv','txt','json'].includes(fmt)||/\.(npz|npy|h5|edf|bdf)$/i.test(item.uri||'');
+    return binary?{icon:'database',tone:'data'}:{icon:'table_view',tone:'table'};
+  }
+  return {icon:'grid_on',tone:'process'};
+};
+const toolIcon=(name:string)=>({list_files:'folder_open',workspace_files:'folder_open',read_file:'description',write_file:'edit_square',edit_file:'edit_square',save_to_workspace:'folder_open',read_document:'menu_book',read_artifact:'description',inspect_record:'troubleshoot',update_record_metadata:'edit_square',inspect_image:'image',search_knowledge:'search',knowledge_graph:'hub',device_lookup:'search',plot:'show_chart',export:'download',run_python:'terminal',preprocess:'tune',clean_artifacts:'auto_fix_high',segment_signal:'view_week',extract_features:'grid_on',detect_transients:'troubleshoot',workspace_quality:'rule',analyze_signal:'waves',route_model:'hub',list_models:'hub',check_model_compat:'rule',run_model:'psychology',recognize_emotion:'psychology',save_emotion_assessment:'insights'}[name]||'waves');
+const scriptLabel=(tool:Tool)=>tool.name==='run_python'&&typeof tool.args?.label==='string'?tool.args.label.trim():'';
+const OperationGroup=memo(function OperationGroup({group,options,engage,startedAt,settled=false}:{group:ToolGroup;options:Options;engage:()=>void;startedAt?:number;settled?:boolean}){
   const [expanded,setExpanded]=useState(false);
   const active=group.tools.filter(tool=>tool.status==='running'||tool.status==='preparing');
   const failed=group.tools.filter(tool=>tool.status==='error').length;
   const interrupted=group.tools.filter(tool=>tool.status==='interrupted').length;
-  const done=group.tools.filter(tool=>tool.status==='done').length;
   const current=active.at(-1),last=group.tools.at(-1)!;
   const names=[...new Set(group.tools.map(tool=>options.toolLabel(tool.name)))];
+  const recovered=settled&&failed>0;
   const label=current&&!expanded?current.progress?.at(-1)?.label||`${current.status==='preparing'?'准备':'正在'}${options.toolLabel(current.name)}`:names.length>2?`${names[0]}、${names[1]}等`:names.join('、');
-  const detail=current?(expanded?'':current.progress?.at(-1)?.detail||(current.status==='preparing'?'':options.formatArgs(current.name,current.args))):last.status==='done'?options.toolSummary(last.name,last.result):last.status==='error'?toolErrorText(last):'操作已中断';
-  const status=failed?'有操作未完成':interrupted?'已中断':'';
-  return <section className={'operation-group'+(current&&!expanded?' active':'')+(failed?' has-error':'')} data-group-id={group.id}>
-    <button className="operation-summary" aria-expanded={expanded} aria-controls={'tools-'+group.id} onClick={()=>{setExpanded(!expanded);engage()}}>
-      <Icon name={current&&!expanded?'progress_activity':failed?'error':toolIcon(last.name)}/><span className="operation-copy"><span className="operation-title">{label}</span>{detail&&<span className="operation-description" title={detail}>{detail}</span>}</span>{current&&<Elapsed start={startedAt}/>}<span className="operation-count">{status}</span><Icon name={expanded?'expand_more':'chevron_right'}/>
+  const detail=current?(expanded?'':current.progress?.at(-1)?.detail||(current.status==='preparing'?'':options.formatArgs(current.name,current.args))):last.status==='done'?(last.name==='run_python'?scriptLabel(last):options.toolSummary(last.name,last.result)):last.status==='error'?(recovered?scriptLabel(last):toolErrorText(last)):'操作已中断';
+  const status=recovered?'':failed?'未完成':interrupted?'已中断':'';
+  return <section className={'operation-group'+(current&&!expanded?' active':'')+(recovered?' recovered':failed?' has-error':'')} data-group-id={group.id}>
+    <button className="operation-summary" aria-expanded={expanded} aria-controls={'tools-'+group.id} onClick={()=>{const next=!expanded;setExpanded(next);if(next)engage()}}>
+      <Icon name={current&&!expanded?'progress_activity':failed&&!recovered?'error':toolIcon(last.name)}/><span className="operation-copy"><span className="operation-title">{label}</span>{detail&&<span className="operation-description" title={detail}>{detail}</span>}</span>{current&&<Elapsed start={startedAt}/>}{status&&<span className="operation-count">{status}</span>}<Icon name={expanded?'expand_more':'chevron_right'}/>
     </button>
     <div id={'tools-'+group.id} className="operation-details" hidden={!expanded}>{group.tools.map(tool=><ToolRow key={tool.id} tool={tool} options={options} compact={group.tools.length===1} showProgress={expanded}/>)}</div>
   </section>;
@@ -115,10 +136,10 @@ export const UserMessage=memo(({row,options}:{row:User;options:Options})=><>
 
 function turnReferences(row:Turn,options:Options){const ids:string[]=[];for(const entry of row.entries)if(entry.type==='message')for(const id of options.references(entry.text))if(options.source(id)&&!ids.includes(id))ids.push(id);return new Map(ids.map((id,index)=>[id,index+1]))}
 export const AgentTurn=memo(function AgentTurn({row,options,toggle,engage,metadataVersion}:{row:Turn;options:Options;toggle:(id:string)=>void;engage:(id:string)=>void;metadataVersion:number}){
-  const engageTurn=useCallback(()=>engage(row.id),[engage,row.id]);
+  const engageTurn=useCallback(()=>{if(row.running)engage(row.id)},[engage,row.id,row.running]);
   const referenceKeys=[...turnReferences(row,options).keys()].join('|'),numbers=useMemo(()=>new Map(referenceKeys?referenceKeys.split('|').map((id,index)=>[id,index+1]):[]),[referenceKeys]),tools=row.entries.filter((entry):entry is Tool=>entry.type==='tool'&&options.toolVisible(entry.name));
   const process=row.entries.filter(entry=>entry.type==='message'?entry.phase==='commentary'&&entry.text.length>0:options.toolVisible(entry.name));
-  const running=tools.filter(entry=>entry.status==='running'||entry.status==='preparing').at(-1),open=row.waiting||row.open===true;
+  const running=tools.filter(entry=>entry.status==='running'||entry.status==='preparing').at(-1),open=row.waiting||row.open!==false;
   const groups=groupEntries(row.entries,options);
   const latestComment=process.filter((entry):entry is Message=>entry.type==='message').at(-1);
   const [commentPreview,setCommentPreview]=useState<string|undefined>(undefined),[recentCompletion,setRecentCompletion]=useState(false);
@@ -139,29 +160,36 @@ export const AgentTurn=memo(function AgentTurn({row,options,toggle,engage,metada
   const deliveries=workspaceDeliveries(row),saved=new Set(deliveries.flatMap(delivery=>delivery.files.map((file:any)=>file.artifact_id).filter(Boolean)));
   const artifacts=resultItems(row.artifacts,options.artifact).filter(item=>!saved.has(item.artifact_id));
   const autoPlots=!row.running&&answers.length>0?artifacts.filter(item=>item.kind==='plot'&&!allMessageText.includes(item.artifact_id)).slice(0,2):[];
-  const deliverables=!row.running&&answers.length>0?artifacts.filter(item=>['report','prediction','emotion_assessment','table'].includes(item.kind)).slice(0,4):[];
+  const autoPlotIds=new Set(autoPlots.map(item=>item.artifact_id));
+  const deliverables=!row.running&&answers.length>0?artifacts.filter(item=>['report','prediction','emotion_assessment','table','normalized_signal'].includes(item.kind)||(item.kind==='plot'&&!autoPlotIds.has(item.artifact_id)&&!allMessageText.includes(item.artifact_id))).slice(0,4):[];
   const writing=row.entries.some(entry=>entry.type==='message'&&entry.phase!=='commentary'&&!entry.done&&entry.text);
   const reasoningVisible=Boolean(row.reasoning)&&reasoningPhase!=='hidden';
   const label=running?running.progress?.at(-1)?.label||`${running.status==='preparing'?'准备':'正在'}${options.toolLabel(running.name)}`:writing?'正在回复':'思考中';
   const toolActivityVisible=running&&row.open!==false;
   const publicProgressVisible=row.open!==false&&commentPreview===latestComment?.id&&Boolean(latestComment);
   const showProcess=process.length>0;
-  const processLabel=row.running?'处理过程':row.stopped?'已停止':row.error||!answers.length?'查看处理过程':'已完成';
+  const settled=!row.running&&!row.error&&!row.stopped&&answers.length>0,brief=settled&&row.open===undefined&&!row.waiting;
+  const processLabel=row.waiting?'等待回答':row.running?'处理中':row.stopped?'已停止':row.error?'未完成':answers.length?'已完成':'处理过程';
   const lastGroup=groups.filter((entry):entry is ToolGroup=>entry.type==='tools').at(-1);
   const connectionError=row.error&&/\b(?:read|write|dial) tcp\b|\bwsarecv\b/.test(row.error);
   const sourceGroups=new Map<string,{id:string;source:any;numbers:number[]}>();
   for(const [id,number] of numbers){const source=options.source(id),key=source.manifest_id||source.original_url||source.doc_id||source.title;const group=sourceGroups.get(key);if(group)group.numbers.push(number);else sourceGroups.set(key,{id,source,numbers:[number]})}
+  const summaryText=[artifacts.length?resultSummary(artifacts):'',deliveries.length?workspaceSummary(deliveries):''].filter(Boolean).join(' · ');
   return <article className={'msg agent'+(row.running?' is-running':'')+(showProcess?' has-process':'')} data-turn-id={row.id}><div className="bubble">
-    {showProcess&&<div className="turn-process"><button className="activity-summary" onClick={()=>toggle(row.id)} aria-label="查看处理过程" aria-expanded={open} aria-controls={'entries-'+row.id}><span>{row.running?'分析过程':processLabel}</span>{!row.running&&<Elapsed start={row.startedAt} end={row.finishedAt}/>}<span className="activity-count">{tools.length>0?`${tools.length} 步`:''}</span><Icon name={open?'expand_more':'chevron_right'}/></button></div>}
-    <div id={'entries-'+row.id} className={'turn-thread transcript-entries'+(open?' process-open':'')}>
-      {groups.map(entry=>entry.type==='tools'?<div className={'process-entry tool-entry'+(row.open!==false&&(entry.tools.some(tool=>tool.status==='running'||tool.status==='preparing')||recentCompletion&&entry.id===lastGroup?.id)?' is-current':'')} key={entry.id} onPointerDown={engageTurn} onFocusCapture={engageTurn}><OperationGroup group={entry} options={options} engage={engageTurn} startedAt={row.startedAt}/></div>:<div key={entry.id} className={entry.phase==='commentary'?'process-entry commentary-entry'+(row.open!==false&&commentPreview===entry.id?' is-current':''):'answer-entry'} onPointerDown={entry.phase!=='answer'?engageTurn:undefined} onFocusCapture={entry.phase!=='answer'?engageTurn:undefined}><StreamingText message={entry} options={options} numbers={numbers} metadataVersion={metadataVersion}/></div>)}
+    {showProcess&&<div className="turn-process"><button className={'activity-summary'+(row.waiting?' waiting':row.running?' running':row.error?' failed':row.stopped?' stopped':answers.length?' done':'')} onClick={()=>toggle(row.id)} aria-label="查看处理过程" aria-expanded={open&&!brief} aria-controls={'entries-'+row.id}><span className="activity-state" aria-hidden="true"><Icon name={row.waiting?'chat_bubble':row.running?'progress_activity':row.error?'error':row.stopped?'stop':answers.length?'check':'schedule'}/></span><span className="activity-label">{processLabel}</span><span className="activity-count">{tools.length>0?`${tools.length} 步`:''}</span><Elapsed start={row.startedAt} end={row.running?undefined:row.finishedAt}/><Icon name={open&&!brief?'expand_more':'chevron_right'}/></button></div>}
+    <div id={'entries-'+row.id} className={'turn-thread transcript-entries'+(open?' process-open':'')+(brief?' process-brief':'')}>
+      {groups.map(entry=>entry.type==='tools'?<div className={'process-entry tool-entry'+(row.open!==false&&(entry.tools.some(tool=>tool.status==='running'||tool.status==='preparing')||recentCompletion&&entry.id===lastGroup?.id)?' is-current':'')} key={entry.id}><OperationGroup group={entry} options={options} engage={engageTurn} settled={settled}/></div>:<div key={entry.id} className={entry.phase==='commentary'?'process-entry commentary-entry'+(row.open!==false&&commentPreview===entry.id?' is-current':''):'answer-entry'}><StreamingText message={entry} options={options} numbers={numbers} metadataVersion={metadataVersion}/></div>)}
     </div>
     {row.reasoning&&reasoningVisible&&<div className={'reasoning-preview'+(reasoningPhase==='fading'?' is-fading':'')} aria-label="模型思考"><span className="reasoning-label">思考</span><div className="reasoning-text" ref={reasoningText}>{row.reasoning.text}</div></div>}
     {autoPlots.length>0&&<div className={'response-gallery'+(autoPlots.length>1?' two-col':'')}>{autoPlots.map(item=><span key={item.artifact_id} className="response-figure"><button type="button" className="response-figure-open" onClick={()=>options.openArtifact(item.artifact_id)} aria-label={'查看'+options.artifactTitle(item)}><img className="report-image" src={'/artifacts/'+item.artifact_id+'/file'} alt={options.artifactTitle(item)}/></button><span className="figure-caption"><strong>{options.artifactTitle(item)}</strong>{resultDescription(item)&&<span>{resultDescription(item)}</span>}</span></span>)}</div>}
-    {deliverables.length>0&&<div className="turn-deliverables" aria-label="本轮主要交付产物">{deliverables.map(item=><button key={item.artifact_id} type="button" className="deliverable-chip" onClick={()=>options.openArtifact(item.artifact_id)} title={options.artifactTitle(item)}><Icon name={item.kind==='report'?'description':item.kind==='table'?'table_view':'insights'}/><span><strong>{options.artifactTitle(item)}</strong><small>{resultFormat(item)}</small></span></button>)}</div>}
-    {(artifacts.length>0||deliveries.length>0)&&<button className="turn-results-link" aria-label={`查看本轮全部结果：${[artifacts.length?resultSummary(artifacts):'',deliveries.length?workspaceSummary(deliveries):''].filter(Boolean).join(' · ')}`} onClick={()=>options.openResults(row.id)}><Icon name="folder_open"/><span><strong>本轮结果</strong><small>{[artifacts.length?resultSummary(artifacts):'',deliveries.length?workspaceSummary(deliveries):''].filter(Boolean).join(' · ')}</small></span><span className="results-open-label">查看全部</span><Icon name="chevron_right"/></button>}
+    {deliverables.length>0&&<div className="turn-deliverables" aria-label="本轮主要交付产物">{deliverables.map(item=>{const visual=artifactIcon(item),desc=resultDescription(item),fmt=resultFormat(item);return <button key={item.artifact_id} type="button" className="deliverable-chip" data-kind-tone={visual.tone} onClick={()=>options.openArtifact(item.artifact_id)} title={options.artifactTitle(item)}><span className="kind-badge" data-kind-tone={visual.tone}><Icon name={visual.icon}/></span><span className="deliverable-copy"><strong>{options.artifactTitle(item)}</strong><small>{[fmt,desc||resultKindLabel(item)].filter(Boolean).join(' · ')}</small></span></button>})}</div>}
+    {(artifacts.length>0||deliveries.length>0)&&<button className="turn-results-link" aria-label={`查看本轮全部结果：${summaryText}`} onClick={()=>options.openResults(row.id)}>
+      <Icon name="folder_open"/>
+      <span><strong>查看全部产物</strong><small>{summaryText}</small></span>
+      <Icon name="chevron_right"/>
+    </button>}
     {numbers.size>0&&answers.length>0&&<div className="turn-sources"><span className="sources-label">来源</span>{[...sourceGroups].map(([key,group])=><button key={key} className="source-chip" data-know={group.id} title={options.sourceTitle(group.source)+' · 引用 '+group.numbers.join('、')}><span className="source-number">{group.numbers.join(',')}</span><span className="source-chip-title">{options.sourceTitle(group.source)}</span></button>)}</div>}
-    {row.running&&!row.waiting&&!toolActivityVisible&&!publicProgressVisible&&!writing&&!reasoningVisible&&<div className="active-status" role="status" data-activity={running?'working':row.activity||'thinking'}><span className="working-dot" aria-hidden="true"/><span>{label}</span><Elapsed start={row.startedAt}/></div>}
+    {row.running&&!row.waiting&&!toolActivityVisible&&!publicProgressVisible&&!writing&&!reasoningVisible&&<div className="active-status" role="status" data-activity={running?'working':row.activity||'thinking'}><span className="working-dot" aria-hidden="true"/><span>{label}</span>{!showProcess&&<Elapsed start={row.startedAt}/>}</div>}
     {row.waiting&&<div className="waiting-status" role="status"><Icon name="chat_bubble"/>等待你的回答</div>}
     {row.error&&<div className="error-box" role="alert"><Icon name="error"/><div className="error-copy"><strong>{connectionError?'连接中断':'请求未完成'}</strong><p>{connectionError?'模型服务连接中断，请重试。':row.error}</p>{connectionError&&<details className="error-details"><summary>查看错误详情</summary><p>{row.error}</p></details>}</div><button className="chip small" onClick={options.retry}>重试</button></div>}
     {row.stopped&&<div className="sysnote">已停止，已生成的内容保留在这里</div>}

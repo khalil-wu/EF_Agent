@@ -113,6 +113,7 @@ var (
 	referenceID     = regexp.MustCompile(`\b(?:art|sig|k)_[0-9a-f]{6,}[A-Za-z0-9_]*`)
 	artifactLink    = regexp.MustCompile(`artifact://([A-Za-z0-9_.-]+)`)
 	artifactLinkExt = regexp.MustCompile(`\.[A-Za-z0-9]{1,8}$`)
+	dataFileMention = regexp.MustCompile(`(?i)(?:[\w./\\-]+\.(?:edf|bdf|set|vhdr|ahdr|fif|npy|npz|mat|dat|csv|tsv|cnt|gdf|eeg|mff|txt)\b|\b(?:sig|art)_[0-9a-f]{6,})`)
 )
 
 func announcesUnexecutedWork(answer string) bool {
@@ -313,6 +314,22 @@ func (s *Session) hasDataContextOrTools(totalTools int) bool {
 		if m.Role == "user" && strings.Contains(m.Content, "<file_references>") {
 			return true
 		}
+	}
+	return false
+}
+
+// hasActiveTaskTarget reports whether the latest user message in this run explicitly names a data file or record ID.
+func (s *Session) hasActiveTaskTarget() bool {
+	for i := len(s.Messages) - 1; i >= s.runStart && i >= 0; i-- {
+		m := s.Messages[i]
+		if m.Role != "user" {
+			continue
+		}
+		trimmed := strings.TrimSpace(m.Content)
+		if strings.HasPrefix(trimmed, "<reflection>") || strings.HasPrefix(trimmed, "<compaction_summary>") {
+			continue
+		}
+		return dataFileMention.MatchString(trimmed)
 	}
 	return false
 }
@@ -606,10 +623,14 @@ func CompletionCheckWithOptions(storage string, maxRounds int, opts eeg.Options)
 			}
 		}
 
-		// Tier 1.5: Zero-tool announced / self-staged work plan without emitting tool_calls is a HardViolation.
-		if totalTools == 0 && announcesUnexecutedWork(answer) {
-			decision.HardViolations = append(decision.HardViolations,
-				"回复列出了工作计划或宣布了要执行的分析步骤，但本次请求尚未调用任何工具（未发出 tool_calls），结果与图表产物都还不存在。请立即在同一轮发出实际工具调用执行计算，切勿只写计划或自演结果；若因缺少前置条件无法执行，请直接说明原因。")
+		// Tier 2.3: Zero-tool announced / self-staged work plan without emitting tool_calls.
+		// Gated on real data context or explicit data targets and kept as a SoftWarning (1x max)
+		// so empty-session greetings, general Q&A, and wait-on-user replies are never forced into blind tool calls.
+		if totalTools == 0 && !harness.AdmitsExecutionFailure(answer) &&
+			(s.hasDataContextOrTools(totalTools) || s.hasActiveTaskTarget()) &&
+			announcesUnexecutedWork(answer) {
+			decision.SoftWarnings = append(decision.SoftWarnings,
+				"回复列出了工作计划或宣布了要执行的分析步骤，但本次请求尚未调用任何工具（未发出 tool_calls），结果与图表产物都还不存在。请立即在同一轮发出实际工具调用执行计算，切勿只写计划或自演结果；若因缺少前置条件无法执行或在等待用户提供数据，请直接说明原因。")
 		}
 
 		// Tier 1.6: Delivery file existence gate (.csv/.tsv/.json/.npy/.npz/.png/.edf must exist in session outputs/inputs).
