@@ -511,6 +511,8 @@ def _read_array(path: Path, sample_rate_hz: float | None, max_seconds: float | N
         meta = {k: z[k] for k in z.files if k != key}
     else:
         arr = np.load(path, allow_pickle=False)
+    if arr.ndim == 1 and arr.size > 0:
+        arr = arr.reshape(1, -1)
     if arr.ndim != 2:
         raise ValueError(f"需要二维数组 [channels, samples]，实际形状 {arr.shape}")
     arr = _orient(arr)
