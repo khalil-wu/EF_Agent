@@ -56,7 +56,9 @@ test('prediction cards distinguish logits, probabilities and named regression un
              score_kind:'logits',calibration:{status:'unknown'},aggregation:null,prediction_count:20,
              prediction_preview:[{window_index:0,epoch_index:1,epoch_relative_time_range_s:[-1,1],label:'positive',scores:[-2,4]}]};
  const html=science.predictionSummary(base);assert.match(html,/logits/);assert.match(html,/<b>positive<\/b>[\s\S]*?<em>4\.000<\/em>/);assert.match(html,/1 \/ 20/);assert.match(html,/校准状态未知/);
- assert.match(science.predictionSummary({...base,score_kind:'probabilities',prediction_preview:[{...base.prediction_preview[0],scores:[.2,.8]}]}),/类别概率/);
+ const probabilities=science.predictionSummary({...base,score_kind:'probabilities',prediction_preview:[{...base.prediction_preview[0],scores:[.3,.4]}]});
+ assert.match(probabilities,/类别概率/);assert.match(probabilities,/width:40%/,'a 0.40 winner is not drawn as a full bar');assert.match(probabilities,/刻度固定 0–1/);
+ assert.match(html,/logits 不是概率/);
  const regression=science.predictionSummary({...base,output_kind:'regression',dimensions:[{name:'valence',unit:'rating_1_9'}],prediction_preview:[{window_index:0,values:[6]}]});
  assert.match(regression,/valence 6 rating_1_9/);assert.doesNotMatch(regression,/logits|类别概率/);
  assert.equal(science.artifactTitle({kind:'prediction',summary:{method:'script'}}),'预测产物');
@@ -582,4 +584,21 @@ test('report markdown renders deep headings and horizontal rules',()=>{
  assert.match(html,/<h4>四级<\/h4>/);
  assert.match(html,/<hr>/);
  assert.match(html,/<p>正文<\/p>/);
+});
+
+test('saving to the workspace never overwrites by default and offers a copy or an explicit replacement',async()=>{
+ const requests=[],snacks=[];
+ const runtime={sessionId:'ses',currentWorkspaceID:'ws',workspaceCatalog:[{workspace_id:'ws',root:'/data/Deap'}],reportError(error){assert.fail(error.message)},openReference(){},
+  snack(text,actions){snacks.push({text,actions})},
+  async api(url,options){const body=JSON.parse(options.body);requests.push(body);if(!body.overwrite&&body.path!=='outputs/psd-3.png')throw new Error("FileExistsError: [Errno 17] File exists: '/data/Deap/"+(body.path||'outputs/psd.png')+"'");return {relative_path:body.path||'outputs/psd.png'}}};
+ vm.runInNewContext(source.slice(source.indexOf('async function saveArtifactToWorkspace('),source.indexOf('function askAboutArtifact(')),runtime);
+ await runtime.saveArtifactToWorkspace('art_1','png');
+ assert.deepEqual(requests[0],{overwrite:false,format:'png'});
+ assert.match(snacks[0].text,/已有同名文件：outputs\/psd\.png，未做改动/);
+ assert.deepEqual(Array.from(snacks[0].actions,action=>action.label),['另存副本','替换']);
+ await snacks[0].actions[0].run();
+ assert.deepEqual(requests.slice(1).map(body=>body.path),['outputs/psd-2.png','outputs/psd-3.png']);
+ assert.match(snacks.at(-1).text,/已保存到工作区：outputs\/psd-3\.png/);
+ await snacks[0].actions[1].run();
+ assert.deepEqual(requests.at(-1),{overwrite:true,format:'png',path:'outputs/psd.png'});
 });

@@ -4,7 +4,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 
+from eegagent.worker.app import app
 from eegagent.worker import outputs, store, signals
 from eegagent.worker.inspect_record import inspect_record
 from eegagent.worker.processing import extract_features, preprocess, segment_signal
@@ -60,6 +62,22 @@ def test_builtin_figure_has_native_vectors_and_exact_channel_selection(scientifi
         assert exported["summary"]["analysis_interval"] == result["summary"]["analysis_interval"]
         assert exported["summary"]["title"] == result["summary"]["title"]
         assert exported["summary"]["description"] == result["summary"]["description"]
+    np.testing.assert_array_equal(np.load(manifest["source_path"]), original)
+
+
+def test_viewer_waveform_does_not_create_or_rewrite_analysis_artifacts(scientific_signal):
+    manifest, original = scientific_signal
+    signal = preprocess(manifest["manifest_id"], [{"op": "bandpass", "low": 1, "high": 40}])["artifact"]
+    root = store.ensure_layout()
+    before = {path.name: path.read_bytes() for path in (root / "artifacts").iterdir()}
+    client = TestClient(app, base_url="http://localhost")
+    for _ in range(2):
+        response = client.get(f"/artifacts/{signal['artifact_id']}/waveform")
+        assert response.status_code == 200, response.text if response.status_code != 200 else ""
+        assert response.headers["content-type"] == "image/png"
+        assert response.content.startswith(b"\x89PNG")
+    after = {path.name: path.read_bytes() for path in (root / "artifacts").iterdir()}
+    assert after == before
     np.testing.assert_array_equal(np.load(manifest["source_path"]), original)
 
 

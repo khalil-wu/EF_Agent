@@ -333,8 +333,8 @@ func TestHardViolationsFailUnresolvedWhenBudgetExhaustedAndCatchUnmentionedCorru
 	if err == nil || !strings.Contains(err.Error(), "completion_validation_failed") {
 		t.Fatalf("unresolved fabricated artifact_id silently passed as final_answer: %v", err)
 	}
-	if s.Messages[len(s.Messages)-1].Phase != "interrupted" {
-		t.Fatalf("failed candidate must be marked interrupted, got %q", s.Messages[len(s.Messages)-1].Phase)
+	if s.Messages[len(s.Messages)-1].Phase != "rejected" {
+		t.Fatalf("failed candidate must be rejected rather than published as a partial answer, got %q", s.Messages[len(s.Messages)-1].Phase)
 	}
 
 	// 2. Corrupted payload (AllFinite=false or NullNumericCount>0) blocks delivery even when prose omits art_id,
@@ -375,7 +375,7 @@ func TestHardViolationsFailUnresolvedWhenBudgetExhaustedAndCatchUnmentionedCorru
 		LLM: c2, Executor: seqExec,
 		AllTools: map[string]contracts.ToolDefinition{"run_python": {Name: "run_python"}},
 		SystemFn: func(*Session) string { return "SYS" }, FileCtxFn: func(*Session) string { return "CTX" },
-		Hooks:    Hooks{FinishTurn: CompletionCheck(2)},
+		Hooks: Hooks{FinishTurn: CompletionCheck(2)},
 	}
 	s2 := &Session{ID: "ses_nan_repair", Mode: contracts.ModeReadonly}
 	final2, err2 := Run(context.Background(), cfg2, s2, "计算跨试次差异", func(Event) {})

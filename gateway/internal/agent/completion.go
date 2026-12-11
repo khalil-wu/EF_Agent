@@ -112,8 +112,9 @@ func planContext(s *Session) string {
 var (
 	referenceID     = regexp.MustCompile(`\b(?:art|sig|k)_[0-9a-f]{6,}[A-Za-z0-9_]*`)
 	artifactLink    = regexp.MustCompile(`artifact://([A-Za-z0-9_.-]+)`)
-	artifactLinkExt = regexp.MustCompile(`\.[A-Za-z0-9]{1,8}$`)
-	dataFileMention = regexp.MustCompile(`(?i)(?:[\w./\\-]+\.(?:edf|bdf|set|vhdr|ahdr|fif|npy|npz|mat|dat|csv|tsv|cnt|gdf|eeg|mff|txt)\b|\b(?:sig|art)_[0-9a-f]{6,})`)
+	artifactLinkExt  = regexp.MustCompile(`\.[A-Za-z0-9]{1,8}$`)
+	dataFileMention  = regexp.MustCompile(`(?i)(?:[\w./\\-]+\.(?:edf|bdf|set|vhdr|ahdr|fif|npy|npz|mat|dat|csv|tsv|cnt|gdf|eeg|mff|txt)\b|\b(?:sig|art)_[0-9a-f]{6,})`)
+	actionTaskIntent = regexp.MustCompile(`(?i)(画|绘制|计算|提取|滤波|预处理|去伪迹|清理|清洗|检查|排查|分析|导出|分段|切窗|重采样|重参考|识别|查找|读取|运行|比较|对比|统计|生成报告|plot|compute|extract|filter|preprocess|clean|inspect|analyz|export|segment|run|check|list)`)
 )
 
 func announcesUnexecutedWork(answer string) bool {
@@ -318,7 +319,7 @@ func (s *Session) hasDataContextOrTools(totalTools int) bool {
 	return false
 }
 
-// hasActiveTaskTarget reports whether the latest user message in this run explicitly names a data file or record ID.
+// hasActiveTaskTarget reports whether the latest user message in this run names a data file/ID or an executable analysis intent.
 func (s *Session) hasActiveTaskTarget() bool {
 	for i := len(s.Messages) - 1; i >= s.runStart && i >= 0; i-- {
 		m := s.Messages[i]
@@ -326,10 +327,14 @@ func (s *Session) hasActiveTaskTarget() bool {
 			continue
 		}
 		trimmed := strings.TrimSpace(m.Content)
-		if strings.HasPrefix(trimmed, "<reflection>") || strings.HasPrefix(trimmed, "<compaction_summary>") {
+		if strings.HasPrefix(trimmed, "<reflection>") ||
+			strings.HasPrefix(trimmed, "<compaction_summary>") ||
+			strings.HasPrefix(trimmed, "<file_context>") ||
+			strings.HasPrefix(trimmed, "<latest_context>") ||
+			strings.HasPrefix(trimmed, "<generation_limit>") {
 			continue
 		}
-		return dataFileMention.MatchString(trimmed)
+		return dataFileMention.MatchString(trimmed) || actionTaskIntent.MatchString(trimmed)
 	}
 	return false
 }

@@ -277,7 +277,7 @@ def _plot_overview(source_id, start_s, end_s, channels, band, profile, width):
 
 def plot(kind: str, source_id: str, start_s: float | None = None, end_s: float | None = None,
          channels: list[str] | None = None, band: str | None = None,
-         profile: str = "screen", width: str = "wide") -> dict:
+         profile: str = "screen", width: str = "wide", *, _preview: bool = False) -> dict:
     sizes = FONT_SIZES[profile]
     render = {"figure_profile": profile, "figure_width_mm": WIDTHS[width] * 25.4}
     if kind == "overview":
@@ -338,6 +338,15 @@ def plot(kind: str, source_id: str, start_s: float | None = None, end_s: float |
         if offset:
             caption += f"\n当前信号起点对应原始记录第 {offset:g} 秒"
         _caption(fig, caption, profile, "\n".join(n for n in (note, rate_note) if n))
+        if _preview:
+            # Viewer images reuse the scientific axes without publishing an analysis artifact.
+            plt = _mpl()
+            try:
+                image = io.BytesIO()
+                fig.savefig(image, format="png", dpi=140)
+                return {"preview_png": image.getvalue()}
+            finally:
+                plt.close(fig)
         return _save_plot(fig, "raw", {"kind": "raw", "source": source_id, "start_s": s0, "end_s": s1, "channels": channels, **render},
                           src, [source_id] if source_id.startswith("art_") else [], [s0, s1],
                           {**render, "channels_shown": [names[i] for i in idx], "channels_omitted": [names[i] for i in selected[32:]],

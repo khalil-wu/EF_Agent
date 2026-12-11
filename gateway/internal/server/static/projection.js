@@ -1,16 +1,20 @@
-/* Public transcript rules, shared by live rendering and history replay. */
+/* Shared presentation rules for streaming, snapshots and the legacy shell. */
 const TranscriptProjection=(()=>{
   const internalTools=new Set(['read_skill','request_user_input']);
   function messageKind(message){
-    if(message.role==='user')return /^<(reflection|compaction_summary|file_context|latest_context)>/.test(message.content)?'internal':'user';
-    if(message.role==='assistant')return message.phase?({commentary:'commentary',final_answer:'answer',interrupted:'partial'})[message.phase]:message.tool_calls?.length?'commentary':'answer';
+    if(message.origin==='harness')return 'internal';
+    if(message.role==='user')return (!message.origin&&/^\s*<(reflection|compaction_summary|file_context|latest_context|generation_limit)>/.test(message.content))?'internal':'user';
+    if(message.role==='assistant')return message.phase?({pending:'pending',commentary:'commentary',final_answer:'answer',interrupted:'partial',candidate:'candidate',rejected:'rejected'})[message.phase]||'candidate':message.tool_calls?.length?'commentary':'answer';
     return message.role==='tool'?'tool':'internal';
   }
   function toolVisible(name){return !internalTools.has(name)}
   function publicArtifacts(items,text){
     return items.filter(item=>['plot','report','table','prediction','aggregate'].includes(item.kind)||text.includes(item.artifact_id));
   }
-  function imageReferences(text){return [...text.matchAll(/!\[[^\]]*\]\(artifact:\/\/(art_[0-9a-f]+)\)/g)].map(match=>match[1])}
+  function imageReferences(text){
+    const prose=text.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`]*`/g,'');
+    return [...prose.matchAll(/!\[[^\]]*\]\((?:artifact:\/\/|\/artifacts\/)(art_[0-9a-f]+)(?:\/file)?(?:\?[^)]*)?\)/g)].map(match=>match[1]);
+  }
   function userPresentation(message){return message.presentation||{text:message.content,attachments:[],questions:[]}}
   function activityLabel(steps,running){
     if(running){const current=[...steps].reverse().find(step=>step.classList.contains('run'));return current?current.querySelector('.name').textContent:'正在分析'}
@@ -34,4 +38,5 @@ const TranscriptProjection=(()=>{
   }
   return {messageKind,toolVisible,publicArtifacts,imageReferences,userPresentation,activityLabel,toolSummary};
 })();
+globalThis.TranscriptProjection=TranscriptProjection;
 if(typeof module!=='undefined')module.exports=TranscriptProjection;

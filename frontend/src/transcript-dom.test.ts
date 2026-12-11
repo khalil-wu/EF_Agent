@@ -154,7 +154,7 @@ test('tool disclosure, narrative DOM and scoped detail actions survive streaming
   dom.window.close();
 });
 
-test('progress previews expire, completed work folds, and manually opened details remain available',async t=>{
+test('progress previews expire, completed work stays visible, and the process folds and reopens on request',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const dom=new JSDOM('<div id="chat"></div>',{url:'http://localhost/'});
   Object.assign(globalThis,{window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true});
@@ -177,9 +177,13 @@ test('progress previews expire, completed work folds, and manually opened detail
   await act(async()=>t.mock.timers.tick(5100));
   assert.equal(document.querySelectorAll('.tool-entry.is-current').length,0);
   assert.match(document.querySelector('.answer-entry')!.textContent!,/10 Hz/);
+  const entries=()=>document.querySelector('.transcript-entries')!.classList;
+  assert.equal(entries().contains('process-open')&&entries().contains('process-brief'),true,'the completed steps stay visible without the narration');
   await act(async()=>document.querySelector<HTMLButtonElement>('.activity-summary')!.click());
-  assert.equal(document.querySelector('.transcript-entries')!.classList.contains('process-open'),true);
+  assert.equal(entries().contains('process-open')&&!entries().contains('process-brief'),true,'one click shows the full process');
   assert.match(document.querySelector('.commentary-entry')!.textContent!,/采样率/);
+  await act(async()=>document.querySelector<HTMLButtonElement>('.activity-summary')!.click());
+  assert.equal(entries().contains('process-open'),false,'the next click folds it');
 });
 
 test('expanding one running tool shows its name and current stage once with one progress indicator',async t=>{

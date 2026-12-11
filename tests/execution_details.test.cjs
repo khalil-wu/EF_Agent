@@ -36,13 +36,15 @@ test('methods show recorded scientific values without inventing omitted defaults
 
 test('actual outputs keep preview identities, deduplicate saved files and escape all text and attributes',()=>{
   const file={workspace_id:'ws_project',path:'results/a"b.csv',name:'<img onerror=alert(1)>',kind:'file'};
-  const html=ExecutionDetails.render({name:'run_python',args:{code:'print("<script>")'},result:{code_path:'E:/scratch/run_1.py',stdout:'SECRET_STDOUT',artifacts:[{artifact_id:'art_real',kind:'plot',summary:{title:'<svg onload=alert(1)>'}}],workspace_file:file,workspace_files:[file]}});
+  const html=ExecutionDetails.render({name:'run_python',args:{code:'print("<script>")'},result:{code_path:'E:/scratch/run_1.py',stdout:'rows <b>3</b>\n',artifacts:[{artifact_id:'art_real',kind:'plot',summary:{title:'<svg onload=alert(1)>'}}],workspace_file:file,workspace_files:[file]}});
   assert.equal((html.match(/data-execution-workspace=/g)||[]).length,1);
   assert.match(html,/data-execution-path="results\/a&quot;b.csv"/);
-  assert.doesNotMatch(html,/<script>|<img|<svg|SECRET_STDOUT/);
+  assert.doesNotMatch(html,/<script>|<img|<svg|<b>/);
+  assert.match(html,/<h4>运行输出<\/h4><pre><code>rows &lt;b&gt;3&lt;\/b&gt;<\/code>/,'the script output is readable and escaped');
+  assert.doesNotMatch(html,/E:\/scratch/);
   assert.match(html,/&lt;script&gt;/);
   assert.match(html,/data-execution-artifact="art_real"/);
-  assert.match(html,/<details class="execution-code"><summary>查看执行脚本/);
+  assert.match(html,/<section class="execution-section execution-code"><h4>执行的脚本<\/h4><pre><code>print/,'the script that ran is readable without another click');
   assert.doesNotMatch(html,/<details[^>]* open/);
 });
 

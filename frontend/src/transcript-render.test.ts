@@ -13,6 +13,57 @@ const source={chunk_id:'k_abcdef',title:'EEG指南.pdf',text:'原始引用',page
 const options:Options={session:()=> 'session',source:id=>id===source.chunk_id?source:null,artifact:id=>id===artifact.artifact_id?artifact:null,sourceTitle:value=>value.title,sourceLocation:value=>'第 '+value.page+' 页',references:text=>[...text.matchAll(/k_[0-9a-f]{6,}/g)].map(match=>match[0]),artifactTitle:()=> '功率谱',toolLabel:name=>name,formatArgs:()=> '',toolSummary:()=> '',toolVisible:()=>true,openResults(){},openArtifact(){},openAttachment(){},openReference(){},openTrace(){},copy(){},retry(){},changed(){}};
 const render=(row:Turn)=>renderToStaticMarkup(React.createElement(AgentTurn,{row,options,toggle(){},engage(){},metadataVersion:0}));
 
+test('a plot mentioned only in hidden progress remains a visible primary result',()=>{
+  const row:Turn={type:'turn',id:'plot-output',running:false,waiting:false,stopped:false,artifacts:['art_abcdef'],entries:[
+    {type:'message',id:'progress',phase:'commentary',done:true,text:'已生成 art_abcdef'},
+    {type:'message',id:'answer',phase:'answer',done:true,text:'分析结果如下。'},
+  ]};
+  assert.equal((render(row).match(/<img /g)||[]).length,1);
+});
+
+test('an honest failure answer does not pretend the failed operation recovered',()=>{
+  const row:Turn={type:'turn',id:'unfinished',running:false,waiting:false,stopped:false,artifacts:[],entries:[
+    {type:'tool',id:'plot-failed',name:'plot',args:{},status:'error',result:{error:{code:'missing_input',message:'缺少输入'}}},
+    {type:'message',id:'answer',phase:'answer',done:true,text:'输入不足，图表未生成。'},
+  ]};
+  const html=render(row);
+  assert.doesNotMatch(html,/operation-group recovered/);
+  assert.match(html,/未完成/);
+  assert.doesNotMatch(html,/部分完成/);
+  assert.match(html,/activity-summary failed/);
+  assert.doesNotMatch(html,/activity-summary done/);
+});
+
+test('a rewritten script that succeeds after a failed attempt is a retry, not a partial result',()=>{
+  const row:Turn={type:'turn',id:'script-retry',running:false,waiting:false,stopped:false,artifacts:[],entries:[
+    {type:'tool',id:'first',name:'run_python',args:{code:'print(eeg)'},status:'error',result:{error:{message:"name 'eeg' is not defined"}}},
+    {type:'tool',id:'second',name:'run_python',args:{code:'print(1)'},status:'done',result:{}},
+    {type:'message',id:'final',phase:'answer',done:true,text:'核对完成。'},
+  ]};
+  const html=render(row);
+  assert.doesNotMatch(html,/部分完成/);
+  assert.match(html,/activity-summary done/);
+  assert.match(html,/data-tool-id="first" data-status="error"/);
+  const plots=render({...row,id:'plot-other',entries:[
+    {type:'tool',id:'psd',name:'plot',args:{kind:'psd'},status:'error',result:{error:{message:'缺少输入'}}},
+    {type:'tool',id:'raw',name:'plot',args:{kind:'raw'},status:'done',result:{}},
+    {type:'message',id:'final',phase:'answer',done:true,text:'波形图已生成，PSD 未生成。'},
+  ]});
+  assert.match(plots,/部分完成/);
+});
+
+test('hard-rejected text never becomes an answer, while interrupted legacy drafts stay labelled',()=>{
+  const base:Turn={type:'turn',id:'drafts',running:false,waiting:false,stopped:true,stopReason:'process_exit',artifacts:[],entries:[
+    {type:'message',id:'bad',phase:'rejected',done:true,text:'被拒绝的伪造科学结论'},
+    {type:'message',id:'draft',phase:'candidate',done:true,text:'未交付欢迎语'},
+  ]};
+  const html=render(base);
+  assert.doesNotMatch(html,/被拒绝的伪造科学结论|response-text answer|复制回复/);
+  assert.match(html,/服务重启，生成中断/);
+  assert.match(html,/尚未形成最终答复/);
+  assert.match(html,/<details class="candidate-history"><summary>查看未交付草稿/);
+});
+
 test('rejected argument generation is shown as unexecuted with a readable explanation',()=>{
   const row:Turn={type:'turn',id:'rejected-turn',running:false,open:true,waiting:false,stopped:false,artifacts:[],entries:[{type:'tool',id:'bad',name:'run_python',args:{},status:'error',result:{status:'error',error:{code:'bad_args',message:'arguments are not valid JSON'}}}]};
   const html=render(row);
@@ -64,7 +115,7 @@ test('an interrupted tool in a failed or stopped request never presents an activ
   assert.match(failed,/请求未完成/);
   assert.match(failed,/data-status="interrupted"/);
   assert.doesNotMatch(failed,/正在生成|正在plot|working-dot/);
-  const stopped=render({...row,error:undefined,stopped:true});
+  const stopped=render({...row,error:undefined,stopped:true,stopReason:'user_cancelled'});
   assert.match(stopped,/已停止/);
   assert.doesNotMatch(stopped,/已完成分析|正在plot|working-dot/);
 });
@@ -155,6 +206,10 @@ test('a waiting model has a compact thinking state and finished results keep the
  const done=render({...base,running:false,entries:[{type:'message',id:'plan',phase:'commentary',done:true,text:'先读取文件。'},{type:'message',id:'answer',phase:'answer',done:true,text:'主峰为 10 Hz。'}]});
  assert.match(done,/已完成/);assert.match(done,/主峰为 10 Hz/);assert.doesNotMatch(done,/active-status/);
  assert.match(done,/aria-expanded="false"/);
+ assert.match(done,/transcript-entries process-open process-brief/,'a finished reply keeps its steps and hides the narration until asked');
+ const entries:any=[{type:'message',id:'plan',phase:'commentary',done:true,text:'先读取文件。'},{type:'message',id:'answer',phase:'answer',done:true,text:'主峰为 10 Hz。'}];
+ const full=render({...base,running:false,open:true,entries});assert.match(full,/aria-expanded="true"/);assert.doesNotMatch(full,/process-brief/);
+ assert.doesNotMatch(render({...base,running:false,open:false,entries}),/process-open/);
 });
 
 test('one active tool stage owns the current progress instead of repeating it as model activity',()=>{

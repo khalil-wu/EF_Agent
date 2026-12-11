@@ -50,7 +50,7 @@ func (s *Session) RestoreSources() {
 
 func (s *Session) assistantMessage(text, phase string) llm.Message {
 	now := time.Now()
-	message := llm.Message{Role: "assistant", Content: text, Phase: phase, Timestamp: &now}
+	message := llm.Message{Role: "assistant", Origin: "assistant", Content: text, Phase: phase, Timestamp: &now}
 	seen := map[string]bool{}
 	for _, id := range citationID.FindAllString(quotedCode.ReplaceAllString(text, ""), -1) {
 		if _, available := s.Sources[id]; available && !seen[id] {

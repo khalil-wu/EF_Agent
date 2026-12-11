@@ -94,7 +94,7 @@ var (
 
 	nextTurnContinuationRe = regexp.MustCompile(`(?i)(请稍候|将在下一轮|下一轮(?:执行|运行|继续|修正|重新|输出)|下一步我将[^。.\n]{0,40}(?:执行|运行|修正|重新|计算|输出)|i will (?:run|execute|fix|recompute) [^.\n]{0,40} next)`)
 
-	waitOnUserClauseRe = regexp.MustCompile(`(?i)(收到.{0,12}后|确认.{0,12}后|提供.{0,12}后|补充.{0,12}后|待.{0,16}后|你可以|您可以|请先|请上传|请提供|先说说|先告诉我|告诉我|帮(?:你|您)规划|随时|只要|需要(?:你|您)|如果|若|一旦|如需|if |once |after you |when you |feel free to |you can |let me know|tell me |share |upload )`)
+	waitOnUserClauseRe = regexp.MustCompile(`(?i)(收到.{0,12}后|确认.{0,12}后|提供.{0,12}后|补充.{0,12}后|待.{0,16}后|你可以|您可以|请先|请上传|请提供|先说说|先告诉我|告诉我|帮(?:你|您)规划|随时(?:告诉|上传|发给|联系|告知|提问)|只要(?:你|您)|需要(?:你|您)|如果|若|一旦|如需|if |once |after you |when you |feel free to |you can |let me know|tell me |share |upload )`)
 
 	admitsFailureRe = regexp.MustCompile(`(?i)(执行失败|无法完成|未能完成|工具报错|运行报错|因缺少|缺少必要|无法执行|不可用|无法计算|无法恢复|无法提取|不可逆|不满足前置|execution failed|unable to complete|failed to run|unavailable|cannot compute|infeasible)`)
 )

@@ -22,8 +22,8 @@ func TestUnverifiedProcessingCannotBecomeSuccessfulWhenReflectionBudgetEnds(t *t
 	if err == nil || !strings.Contains(err.Error(), "completion_validation_failed") {
 		t.Fatalf("unverified output was accepted: %v", err)
 	}
-	if s.Messages[len(s.Messages)-1].Phase != "interrupted" || len(s.Preprocessing) != 1 {
-		t.Fatal("resuming must retain requirements and mark the failed candidate interrupted")
+	if s.Messages[len(s.Messages)-1].Phase != "rejected" || len(s.Preprocessing) != 1 {
+		t.Fatal("resuming must retain requirements and reject the failed candidate")
 	}
 }
 

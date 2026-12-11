@@ -93,6 +93,21 @@ MAPPING = {
     "keyboard": "keyboard",
     "help": "circle-help",
     "schedule": "clock-3",
+    # Sidebar destinations & workbench controls.
+    "models": "layers",
+    "methods": "library",
+    "results": "layout-grid",
+    "sparkles": "sparkles",
+    "eye": "eye",
+    "at_sign": "at-sign",
+    "slash": "slash",
+    "cpu": "cpu",
+    "file_code": "file-code-2",
+    "file_spreadsheet": "file-spreadsheet",
+    "filter": "list-filter",
+    "folder_plus": "folder-plus",
+    "link": "link-2",
+    "arrow_up_right": "arrow-up-right",
 }
 
 
@@ -117,7 +132,7 @@ const IconSystem=(()=>{
   const names=MAPPING;
   const shapes=SHAPES;
   function svg(token){
-    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${shapes[names[token]].join('')}</svg>`;
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${shapes[names[token]].join('')}</svg>`;
   }
   function set(element,token){
     element.dataset.icon=token;

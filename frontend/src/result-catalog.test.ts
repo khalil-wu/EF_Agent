@@ -67,5 +67,8 @@ test('result browser scopes an analysis, searches Chinese names, and renders onl
   assert.equal(dom.window.document.querySelectorAll('.saved-file-row').length,1);
   const download=dom.window.document.querySelector<HTMLAnchorElement>('.saved-file-row a')!;
   assert.equal(download.getAttribute('href'),'/workspaces/ws/file?path=analysis%2Fs02_clean_summary.csv&download=1');
+  rows.push({type:'user',text:'解释一下结果'} as any,{type:'turn',id:'chat-only',artifacts:[],entries:[]} as any);
+  context.$('#resultSearch').value='';context.openResults();
+  assert.match(dom.window.document.querySelector('.result-scope-note')!.textContent!,/最近一次请求没有生成新产物/,'older results are not presented as the latest request');
   dom.window.close();
 });

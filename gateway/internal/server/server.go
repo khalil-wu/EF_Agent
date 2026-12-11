@@ -116,6 +116,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /artifacts/{id}", s.artifactRecord)
 	mux.HandleFunc("GET /artifacts/{id}/file", s.artifactFile)
 	mux.HandleFunc("POST /sessions/{id}/artifacts/{artifact_id}/save", s.saveArtifactToWorkspace)
+	mux.HandleFunc("GET /sessions/{id}/artifacts/{artifact_id}/preview", s.artifactSignalPreview)
 	mux.HandleFunc("GET /knowledge/{id}", s.knowledgeChunk)
 	mux.HandleFunc("GET /sessions/{session_id}/knowledge/{id}", s.knowledgeChunk)
 	mux.HandleFunc("GET /knowledge", s.knowledgeStats)
@@ -291,7 +292,7 @@ func (s *Server) publishLocked(ses *agent.Session) {
 		"vision_model":           ses.VisionModel,
 		"effective_vision_model": s.effectiveVisionModel(ses),
 		"workspace_id":           ses.WorkspaceID,
-		"last_error":             ses.LastError, "last_stopped": ses.LastStopped, "parent_session_id": ses.ParentSessionID, "deleted_at": ses.DeletedAt, "created_at": ses.CreatedAt, "updated_at": ses.UpdatedAt})
+		"last_error":             ses.LastError, "last_stopped": ses.LastStopped, "last_stop_reason": ses.LastStopReason, "runs": ses.Runs, "parent_session_id": ses.ParentSessionID, "deleted_at": ses.DeletedAt, "created_at": ses.CreatedAt, "updated_at": ses.UpdatedAt})
 	if err != nil {
 		panic(err)
 	}
@@ -786,6 +787,8 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 	stopCtx, stop := context.WithCancel(ctx)
 	s.cancels[ses.ID] = stop
 	s.live[ses.ID] = &liveRun{id: newID("run"), startedAt: time.Now(), changed: make(chan struct{})}
+	record := &agent.RunRecord{ID: s.live[ses.ID].id, Status: "running", StartedAt: s.live[ses.ID].startedAt}
+	ses.Runs = append(ses.Runs, record)
 	if in.Mode != "" {
 		ses.Mode = contracts.PermissionMode(in.Mode)
 	}
@@ -804,6 +807,15 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		run := s.live[ses.ID]
 		ev.RunID, ev.Sequence = run.id, uint64(len(run.events)+1)
+		if ev.Type == "message_started" {
+			record.MessageIDs = append(record.MessageIDs, ev.MessageID)
+		}
+		if ev.Type == "message_completed" && ev.Phase == "final_answer" {
+			record.FinalMessageID = ev.MessageID
+		}
+		if ev.Type == "reasoning_delta" {
+			ev.Visibility = "internal"
+		}
 		run.events = append(run.events, ev)
 		sentError = sentError || ev.Type == "error"
 		if ev.Type == "error" {
@@ -811,9 +823,10 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 		}
 		if ev.Type == "stopped" {
 			ses.LastStopped = true
+			ses.LastStopReason = "user_cancelled"
 		}
 		switch ev.Type {
-		case "agent_start", "message_completed", "turn_end", "artifact_ready", "knowledge_retrieved", "skill_activated", "user_input_requested", "compaction_end", "error", "stopped":
+		case "agent_start", "message_completed", "turn_end", "artifact_ready", "knowledge_retrieved", "skill_activated", "user_input_requested", "compaction_end", "error", "stopped", "run_finished":
 			s.publishLocked(ses)
 		}
 		switch ev.Type {
@@ -868,12 +881,32 @@ func (s *Server) message(w http.ResponseWriter, r *http.Request) {
 		for _, text := range pending {
 			ses.Messages = append(ses.Messages, text)
 		}
+		finished := time.Now()
+		record.Status, record.FinishedAt = "completed", &finished
+		switch {
+		case stopCtx.Err() == context.Canceled && ctx.Err() == nil:
+			record.Status, record.Reason = "interrupted", "user_cancelled"
+		case ctx.Err() == context.DeadlineExceeded:
+			record.Status, record.Reason = "failed", "deadline"
+		case errors.Is(runErr, agent.ErrTurnBudget):
+			record.Status, record.Reason = "interrupted", "turn_budget"
+		case runErr != nil:
+			record.Status, record.Reason = "failed", "execution_error"
+			if ses.CompletionFailure != "" {
+				record.Reason = "validation_failed"
+			}
+		case ses.PendingInput != nil:
+			record.Status = "waiting_for_user"
+		}
 		s.persist(ses)
 		delete(s.cancels, ses.ID)
 		s.publishLocked(ses)
 		s.mu.Unlock()
 		break
 	}
+	result, _ := json.Marshal(record)
+	emit(agent.Event{Type: "run_finished", Timestamp: time.Now(), Result: result})
+	log.Printf("session=%s run=%s status=%s reason=%s final_message_id=%s build=%s", ses.ID, record.ID, record.Status, record.Reason, record.FinalMessageID, os.Getenv("EEGAGENT_GATEWAY_BUILD_ID"))
 	emit(agent.Event{Type: "session_saved", Timestamp: time.Now()})
 }
 
@@ -952,6 +985,61 @@ func (s *Server) artifactFile(w http.ResponseWriter, r *http.Request) {
 }
 
 var artifactURLRe = regexp.MustCompile(`artifact://(art_[0-9a-f]+)`)
+
+// artifactSignalPreview renders the waveform of a processed signal so its result page shows the data itself.
+func (s *Server) artifactSignalPreview(w http.ResponseWriter, r *http.Request) {
+	ses := s.get(r.PathValue("id"))
+	if ses == nil {
+		writeJSON(w, 404, map[string]string{"error": "会话不存在"})
+		return
+	}
+	s.mu.Lock()
+	view := s.views[ses.ID]
+	s.mu.Unlock()
+	var snapshot struct {
+		Artifacts []struct {
+			ID string `json:"artifact_id"`
+		} `json:"artifacts"`
+	}
+	_ = json.Unmarshal(view, &snapshot)
+	owned := false
+	for _, item := range snapshot.Artifacts {
+		owned = owned || item.ID == r.PathValue("artifact_id")
+	}
+	if !owned {
+		writeJSON(w, 404, map[string]string{"error": "产物不属于当前会话"})
+		return
+	}
+	if s.Worker == nil {
+		writeJSON(w, 502, map[string]string{"error": "本地计算服务不可用"})
+		return
+	}
+	rec, err := artifacts.Load(s.StorageDir, r.PathValue("artifact_id"))
+	if err != nil {
+		writeJSON(w, 404, map[string]string{"error": err.Error()})
+		return
+	}
+	if rec.Kind != "normalized_signal" {
+		writeJSON(w, 400, map[string]string{"error": "只有处理后的信号可以预览波形"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", s.Worker.BaseURL+"/artifacts/"+rec.ArtifactID+"/waveform", nil)
+	response, err := s.Worker.HTTP.Do(req)
+	if err != nil {
+		writeJSON(w, 502, map[string]string{"error": "波形预览无法生成：" + err.Error()})
+		return
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || !strings.HasPrefix(response.Header.Get("Content-Type"), "image/png") {
+		writeJSON(w, 502, map[string]string{"error": "波形预览无法生成"})
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	_, _ = io.Copy(w, response.Body)
+}
 
 func (s *Server) saveArtifactToWorkspace(w http.ResponseWriter, r *http.Request) {
 	ses := s.get(r.PathValue("id"))

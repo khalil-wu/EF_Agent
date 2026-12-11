@@ -40,6 +40,7 @@ type Event struct {
 	Reason         string          `json:"reason,omitempty"`
 	Turn           int             `json:"turn,omitempty"`
 	Phase          string          `json:"phase,omitempty"`
+	Visibility     string          `json:"visibility,omitempty"`
 	CitationIDs    []string        `json:"citation_ids,omitempty"`
 	ArgumentsError string          `json:"arguments_error,omitempty"`
 	RawArguments   string          `json:"raw_arguments,omitempty"`
@@ -108,6 +109,8 @@ type Session struct {
 	Running             bool
 	LastError           string
 	LastStopped         bool
+	LastStopReason      string
+	Runs                []*RunRecord
 	LLMModel            string
 	VisionModel         string
 	ImageObservations   map[string]string
@@ -121,6 +124,17 @@ type Session struct {
 	completionChecks    int
 	runStart            int
 	toolsSinceStopBlock int
+}
+
+// RunRecord describes delivery state, independently of model steps and disk checkpoints.
+type RunRecord struct {
+	ID             string     `json:"id"`
+	Status         string     `json:"status"`
+	Reason         string     `json:"reason,omitempty"`
+	StartedAt      time.Time  `json:"started_at"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+	MessageIDs     []string   `json:"message_ids,omitempty"`
+	FinalMessageID string     `json:"final_message_id,omitempty"`
 }
 
 // SessionCarrier implementation for clean domain plugin access.
@@ -197,7 +211,7 @@ func (s *Session) Steer(text string, presentation *llm.InputPresentation) {
 	s.steerMu.Lock()
 	defer s.steerMu.Unlock()
 	now := time.Now()
-	s.steer = append(s.steer, llm.Message{Role: "user", Content: text, Presentation: presentation, Timestamp: &now})
+	s.steer = append(s.steer, llm.Message{Role: "user", Origin: "user", Content: text, Presentation: presentation, Timestamp: &now})
 }
 
 func (s *Session) DrainSteering() []llm.Message {
@@ -250,7 +264,7 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 	if len(cfg.Skills) == 0 {
 		s.ActiveSkill = nil
 	}
-	s.LastError, s.LastStopped = "", false
+	s.LastError, s.LastStopped, s.LastStopReason = "", false, ""
 	s.ToolErrors = 0
 	s.runSeq++
 	s.runStart = len(s.Messages)
@@ -275,7 +289,7 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 		s.PendingInput = nil
 		s.KnowledgeQuery = ""
 		now := time.Now()
-		s.Messages = append(s.Messages, llm.Message{Role: "user", Content: userText, Presentation: cfg.InputPresentation, Timestamp: &now})
+		s.Messages = append(s.Messages, llm.Message{Role: "user", Origin: "user", Content: userText, Presentation: cfg.InputPresentation, Timestamp: &now})
 	} else {
 		// Resuming an existing transcript: synchronize any legacy Preprocessing slice into DomainState.
 		st := s.LoadPreprocessDomainState()
@@ -340,10 +354,10 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 				message := s.assistantMessage(text, "interrupted")
 				message.MessageID = messageID
 				s.Messages = append(s.Messages, message)
-				messageEmit(Event{Type: "message_completed", Timestamp: time.Now(), Phase: message.Phase, CitationIDs: message.CitationIDs})
+				messageEmit(Event{Type: "message_completed", Timestamp: time.Now(), Text: text, Phase: message.Phase, CitationIDs: message.CitationIDs})
 			}
 			if errors.Is(err, llm.ErrOutputLimit) {
-				s.Messages = append(s.Messages, llm.Message{Role: "user", Content: "<generation_limit>上次回答达到输出长度上限。根据已完成的工具结果继续完成用户请求，省略已说过的内容；需要长代码时分段保存再执行。</generation_limit>"})
+				s.Messages = append(s.Messages, llm.Message{Role: "user", Origin: "harness", Content: "<generation_limit>上次回答达到输出长度上限。根据已完成的工具结果继续完成用户请求，省略已说过的内容；需要长代码时分段保存再执行。</generation_limit>"})
 				if err := checkpoint(); err != nil {
 					return "", err
 				}
@@ -363,20 +377,20 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 			if len(injected) == 0 && cfg.Hooks.FinishTurn != nil {
 				if cont, inject := cfg.Hooks.FinishTurn(ctx, s, text); cont && inject != "" {
 					reflection = inject
-					message.Phase = "commentary"
+					message.Phase = "candidate"
 					s.Messages[len(s.Messages)-1].Phase = message.Phase
 					s.toolsSinceStopBlock = 0
 				}
 			}
 			if s.CompletionFailure != "" {
-				message.Phase = "interrupted"
+				message.Phase = "rejected"
 				s.Messages[len(s.Messages)-1].Phase = message.Phase
-				messageEmit(Event{Type: "message_completed", Timestamp: time.Now(), Phase: message.Phase})
+				messageEmit(Event{Type: "message_completed", Timestamp: time.Now(), Text: text, Phase: message.Phase})
 				err := fmt.Errorf("completion_validation_failed: %s", s.CompletionFailure)
 				emit(Event{Type: "error", Timestamp: time.Now(), Text: err.Error()})
 				return text, errors.Join(err, checkpoint())
 			}
-			messageEmit(Event{Type: "message_completed", Timestamp: time.Now(), Phase: message.Phase, CitationIDs: message.CitationIDs})
+			messageEmit(Event{Type: "message_completed", Timestamp: time.Now(), Text: text, Phase: message.Phase, CitationIDs: message.CitationIDs})
 			final = text
 			if len(injected) > 0 {
 				for _, t := range injected {
@@ -396,7 +410,7 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 			}
 			if reflection != "" {
 				emit(Event{Type: "reflection_created", Timestamp: time.Now(), Reason: reflection})
-				s.Messages = append(s.Messages, llm.Message{Role: "user", Content: "<reflection>\n" + reflection + "\n</reflection>"})
+				s.Messages = append(s.Messages, llm.Message{Role: "user", Origin: "harness", Content: "<reflection>\n" + reflection + "\n</reflection>"})
 				if err := checkpoint(); err != nil {
 					return "", err
 				}
@@ -422,7 +436,7 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 			asst.ToolCalls = append(asst.ToolCalls, tc)
 		}
 		s.Messages = append(s.Messages, asst)
-		messageEmit(Event{Type: "message_completed", Timestamp: time.Now(), Phase: asst.Phase, CitationIDs: asst.CitationIDs})
+		messageEmit(Event{Type: "message_completed", Timestamp: time.Now(), Text: text, Phase: asst.Phase, CitationIDs: asst.CitationIDs})
 
 		if isParallelSafeBatch(cfg.AllTools, calls, cfg.MaxToolsPer, s.PendingInput) {
 			executeParallelReadonlyBatch(ctx, cfg, s, calls, messageEmit, emit)
@@ -483,7 +497,7 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 		emit(Event{Type: "turn_end", Timestamp: time.Now(), Turn: turn})
 	}
 	budgetErr := fmt.Errorf("%w（%d 轮）；已完成结果已保留，可继续处理未完成事项", ErrTurnBudget, cfg.MaxTurns)
-	s.Messages = append(s.Messages, llm.Message{Role: "user", Content: "<reflection>\n本次执行达到轮数预算，工具已停止，任务尚未完成。只汇报工具已证实的已完成结果、未完成事项和实际存在的文件路径。明确这是未完成的部分结果，可以继续处理。\n</reflection>"})
+	s.Messages = append(s.Messages, llm.Message{Role: "user", Origin: "harness", Content: "<reflection>\n本次执行达到轮数预算，工具已停止，任务尚未完成。只汇报工具已证实的已完成结果、未完成事项和实际存在的文件路径。明确这是未完成的部分结果，可以继续处理。\n</reflection>"})
 	system := cfg.SystemFn(s)
 	if cfg.Hooks.PrepareRequest != nil {
 		if err := cfg.Hooks.PrepareRequest(ctx, s, &system); err != nil {
@@ -505,7 +519,7 @@ func Run(ctx context.Context, cfg Config, s *Session, userText string, emit func
 		message := s.assistantMessage(text, "interrupted")
 		message.MessageID = messageID
 		s.Messages = append(s.Messages, message)
-		messageEmit(Event{Type: "message_completed", Timestamp: time.Now(), Phase: message.Phase, CitationIDs: message.CitationIDs})
+		messageEmit(Event{Type: "message_completed", Timestamp: time.Now(), Text: text, Phase: message.Phase, CitationIDs: message.CitationIDs})
 	}
 	return text, errors.Join(budgetErr, err, checkpoint())
 }

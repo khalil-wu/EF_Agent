@@ -212,7 +212,7 @@ func TestFinishTurnInjectsOneMoreRound(t *testing.T) {
 	if final != "补充：不能做 X。" {
 		t.Fatalf("final=%q", final)
 	}
-	if s.Messages[1].Phase != "commentary" || s.Messages[3].Phase != "final_answer" {
+	if s.Messages[1].Phase != "candidate" || s.Messages[3].Phase != "final_answer" {
 		t.Fatalf("reflected candidate was projected as a final answer: %+v", s.Messages)
 	}
 }

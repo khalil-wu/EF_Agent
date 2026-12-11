@@ -6,7 +6,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#262624" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#1c1c1a" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 <script>try{document.documentElement.dataset.theme=localStorage.getItem('eeg-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}catch(e){}</script>
 <link rel="stylesheet" href="/static/app.css">
@@ -17,11 +17,18 @@
 <main>
   <header class="appbar">
     <button class="icon-btn state" id="drawerBtn" title="切换侧栏 (Ctrl B)" aria-label="切换侧栏" aria-expanded="true" aria-controls="drawer"><span class="ms">view_sidebar</span></button>
-    <div class="title"><span class="title-l" id="sessionLabel">新分析</span><span class="sub" id="branchLabel" hidden>分支分析</span></div>
+    <div class="title">
+      <div class="title-row">
+        <span class="title-l" id="sessionLabel">新分析</span>
+        <span class="workspace-crumb" id="workspacePill" hidden><span id="workspacePillName"></span></span>
+        <span class="sub" id="branchLabel" hidden>分支</span>
+      </div>
+    </div>
     <span class="grow"></span>
+    <button type="button" class="skill-crumb" id="skillPill" title="切换分析方法" hidden><span id="skillPillName"></span></button>
     <span class="status" id="connChip" title="LLM"><span class="dot" id="connDot"></span><span id="connText">连接中</span></span>
     <button class="icon-btn state" id="newSession" title="新分析"><span class="ms">edit_square</span></button>
-    <button class="panel-toggle state" id="sheetBtn" title="查看数据、结果和依据" aria-expanded="false" aria-controls="detailPanel"><span class="ms">panel_right</span><span class="panel-toggle-label">详情</span></button>
+    <button class="panel-toggle state" id="sheetBtn" title="产物与文件" aria-expanded="false" aria-controls="detailPanel"><span class="ms">panel_right</span><span class="panel-toggle-label">产物</span><span class="panel-toggle-badge" id="sheetBadge" hidden></span></button>
   </header>
 
   <div id="chat" aria-label="对话内容">
@@ -45,8 +52,8 @@
       <div class="main">
         <button class="icon-btn state" id="attach" title="添加 EEG、视频、图片或文档；也可粘贴图片"><span class="ms">add</span></button>
         <input type="file" id="file" hidden multiple>
-        <textarea id="input" rows="1" placeholder="给 EFAgent 发送消息… 输入 @ 引用文件" aria-label="消息" aria-controls="commandMenu mentionMenu" aria-autocomplete="list" aria-expanded="false"></textarea>
-        <button class="llm-selector" id="llmSelector" title="切换对话模型" aria-expanded="false" aria-controls="llmPicker"><span id="composerModel">选择模型</span><span class="ms">expand_more</span></button>
+        <textarea id="input" rows="1" placeholder="输入问题，@ 引用文件" aria-label="消息" aria-controls="commandMenu mentionMenu" aria-autocomplete="list" aria-expanded="false"></textarea>
+        <button class="llm-selector" id="llmSelector" title="切换模型" aria-expanded="false" aria-controls="llmPicker"><span id="composerModel">选择模型</span><span class="llm-vision-badge" id="composerVision" hidden><span id="composerVisionName"></span></span><span class="ms llm-chevron">expand_more</span></button>
         <button class="send" id="send" disabled title="发送 (Enter)"><span class="ms">arrow_upward</span></button>
       </div>
     </div>
@@ -58,45 +65,88 @@
   </div>
 </main>
 
-<aside class="sheet" id="detailPanel" aria-label="分析详情"><div class="sheet-inner">
-  <div class="sheet-head"><button class="icon-btn" id="detailBack" title="返回结果" aria-label="返回结果" hidden><span class="ms">chevron_left</span></button><span class="title-m" id="panelTitle">分析面板</span><span class="grow"></span><button class="icon-btn state" id="sheetWide" title="加宽面板" aria-label="加宽面板" aria-pressed="false"><span class="ms">open_in_full</span></button><button class="icon-btn state" id="sheetClose" title="关闭"><span class="ms">close</span></button></div>
-  <div class="tabs" role="tablist" aria-label="证据类型">
-    <button class="tab" role="tab" data-tab="data">文件<span class="badge" id="bData"></span></button>
-    <button class="tab" role="tab" data-tab="art">结果<span class="badge" id="bArt"></span></button>
-    <button class="tab" role="tab" data-tab="model" hidden>模型</button>
-    <button class="tab" role="tab" data-tab="know">来源<span class="badge" id="bKnow"></span></button>
-    <button class="tab" role="tab" data-tab="skill" hidden>能力</button>
+<aside class="sheet" id="detailPanel" aria-label="产物与文件"><div class="sheet-inner">
+  <div class="sheet-head">
+    <button class="icon-btn" id="detailBack" title="返回结果" aria-label="返回结果" hidden><span class="ms">chevron_left</span></button>
+    <span class="title-m sheet-modal-title" id="panelTitle">产物</span>
+    <div class="tabs browser-tabs" role="tablist" aria-label="视图">
+      <button class="tab" role="tab" data-tab="art"><span>产物</span><span class="badge" id="bArt" hidden></span></button>
+      <button class="tab" role="tab" data-tab="data"><span>文件</span><span class="badge" id="bData" hidden></span></button>
+      <button class="tab" role="tab" data-tab="model" hidden>模型</button>
+      <button class="tab" role="tab" data-tab="know"><span>来源</span><span class="badge" id="bKnow" hidden></span></button>
+      <button class="tab" role="tab" data-tab="skill" hidden>能力</button>
+    </div>
+    <div class="browser-open-tab" id="openFileTab" hidden>
+      <span class="ms" id="openFileTabIcon">description</span>
+      <span class="browser-tab-name" id="openFileTabName"></span>
+      <button type="button" class="browser-tab-close" id="openFileTabClose" title="返回" aria-label="返回"><span class="ms">chevron_left</span></button>
+    </div>
+    <span class="grow"></span>
+    <button class="icon-btn state" id="sheetWide" title="加宽面板" aria-label="加宽面板" aria-pressed="false"><span class="ms">open_in_full</span></button>
+    <button class="icon-btn state" id="sheetClose" title="关闭"><span class="ms">close</span></button>
   </div>
   <div class="sheet-body">
     <div class="pane" role="tabpanel" id="pane-model">
-      <div class="panel-intro"><h3>给任务选择合适的模型</h3><p>识别模型负责预测，分析助手负责调度与解释。输入要求和接入状态来自模型登记表。</p></div>
+      <div class="panel-intro"><h3>识别模型</h3><p>输入要求与接入状态来自模型登记表。</p></div>
       <div class="model-filters" role="group" aria-label="筛选模型任务"><button class="on" data-model-task="emotion">情绪</button><button data-model-task="sleep_stage">睡眠</button><button data-model-task="embedding">表征</button></div>
       <div id="modelList" aria-live="polite"><p class="muted">正在读取模型目录…</p></div>
-      <details class="model-onboarding"><summary><span class="ms">chevron_right</span>接入自己的训练模型</summary><p>在 configs/model_registry.yaml 登记权重、输入契约、标签顺序与评测协议，并实现推理执行器。EEGNet 可接入 EEG 情绪任务，CAMER 需要同步面部视频。</p><p>权重与执行器接入后才可运行分类；当前仍可使用信号处理和特征分析。</p></details>
+      <details class="model-onboarding"><summary><span class="ms">chevron_right</span>接入自有模型</summary><p>在 configs/model_registry.yaml 登记权重、输入契约与标签顺序后即可调用。</p></details>
     </div>
     <div class="pane" role="tabpanel" id="pane-data">
-      <div id="dataList"><div class="card outlined muted body-m" id="noData">本次会话的文件会显示在这里，可打开预览。</div><div id="manifests"></div></div>
+      <div id="dataList"><div class="empty-panel muted body-m" id="noData">暂无会话文件</div><div id="manifests"></div></div>
       <section id="attachmentPreview" class="attachment-preview" hidden aria-label="文件预览"></section>
     </div>
     <div class="pane" role="tabpanel" id="pane-art">
-      <div class="card outlined muted body-m" id="noArt">分析生成的图表、报告和数据文件会显示在这里。</div>
-      <section id="resultCatalog" aria-label="结果目录">
-        <div class="result-toolbar"><label id="resultScopeHeading">查看范围</label><button id="resultScope" class="result-scope-trigger" type="button" aria-label="选择分析结果范围" aria-haspopup="listbox" aria-expanded="false" aria-controls="resultScopeMenu"><span id="resultScopeLabel">最近一次分析</span><span class="ms">expand_more</span></button><div id="resultScopeMenu" class="selection-menu" popover role="listbox" aria-label="分析结果范围"></div><input id="resultSearch" type="search" placeholder="搜索名称、说明或文件…" aria-label="搜索结果"></div>
-        <div class="result-type-filters" id="resultTypeFilters" role="group" aria-label="按产物类型筛选"><button type="button" class="on" data-result-type="all">全部</button><button type="button" data-result-type="plot">图表</button><button type="button" data-result-type="table">数据表</button><button type="button" data-result-type="report">报告</button><button type="button" data-result-type="other">信号与评估</button></div>
+      <div class="empty-panel muted body-m" id="noArt">暂无分析产物</div>
+      <section id="resultCatalog" aria-label="产物目录" hidden>
+        <div class="catalog-bar">
+          <div class="result-type-filters" id="resultTypeFilters" role="group" aria-label="按产物类型筛选">
+            <button type="button" class="on" data-result-type="all">全部</button>
+            <button type="button" data-result-type="plot">图表</button>
+            <button type="button" data-result-type="table">数据表</button>
+            <button type="button" data-result-type="report">报告</button>
+            <button type="button" data-result-type="code">脚本</button>
+            <button type="button" data-result-type="other">信号</button>
+          </div>
+          <div class="catalog-tools">
+            <button id="resultScope" class="result-scope-trigger" type="button" aria-label="选择分析结果范围" aria-haspopup="listbox" aria-expanded="false" aria-controls="resultScopeMenu"><span id="resultScopeLabel">最近一次分析</span><span class="ms">expand_more</span></button>
+            <div id="resultScopeMenu" class="selection-menu" popover role="listbox" aria-label="分析结果范围"></div>
+            <button type="button" class="icon-btn catalog-search-btn" id="catalogSearchToggle" title="筛选产物" aria-label="筛选产物"><span class="ms">search</span></button>
+          </div>
+        </div>
+        <div class="catalog-search-row" id="catalogSearchRow" hidden>
+          <input id="resultSearch" type="search" placeholder="搜索产物名称或路径…" aria-label="搜索结果">
+        </div>
         <div id="resultList"></div>
       </section>
-      <section id="resultDetail" aria-label="选中结果" hidden><button class="result-back" id="resultBack"><span class="ms">chevron_left</span>返回结果目录</button><div id="artifacts"></div></section>
+      <section id="resultDetail" aria-label="选中产物" hidden>
+        <div class="viewer-subbar">
+          <button class="icon-btn result-back" id="resultBack" title="返回全部产物" aria-label="返回全部产物"><span class="ms">chevron_left</span></button>
+          <div class="viewer-doc-meta">
+            <strong id="viewerDocTitle"></strong>
+            <span id="viewerDocFormat"></span>
+          </div>
+          <span class="grow"></span>
+          <div class="viewer-stepper" id="artifactStepper" hidden>
+            <button type="button" class="icon-btn" id="artifactPrev" title="上一个" aria-label="上一个"><span class="ms">chevron_left</span></button>
+            <span id="artifactPos">1/1</span>
+            <button type="button" class="icon-btn" id="artifactNext" title="下一个" aria-label="下一个"><span class="ms">chevron_right</span></button>
+          </div>
+          <div class="viewer-icon-actions" id="viewerActions"></div>
+        </div>
+        <div id="artifacts"></div>
+      </section>
     </div>
     <div class="pane" role="region" aria-label="执行详情" id="pane-trace">
-      <div class="card outlined muted body-m" id="noTrace">选择对话中的分析步骤，查看执行详情。</div>
+      <div class="empty-panel muted body-m" id="noTrace">选择对话中的步骤查看详情</div>
       <div class="timeline" id="trace"></div>
     </div>
     <div class="pane" role="tabpanel" id="pane-skill">
-      <div class="card"><div class="label-m muted" style="margin-bottom:6px">当前激活</div><div id="activeSkill" class="muted body-m">自动选择方法</div></div>
+      <div class="card active-skill-card"><div class="label-m muted" style="margin-bottom:4px">当前方法</div><div id="activeSkill" class="body-m">自动选择方法</div></div>
       <div id="skillList"></div>
     </div>
     <div class="pane" role="tabpanel" id="pane-know">
-      <div class="source-empty" id="noKnow">回答使用资料时，你可以从引用标记查看对应原文。</div>
+      <div class="source-empty empty-panel" id="noKnow">暂无引用来源</div>
       <section id="sourceDetail" class="source-detail" hidden></section>
       <div id="knowledge"></div>
       <details class="source-relations"><summary><span class="ms">chevron_right</span>知识关系</summary><div id="facts"></div></details>
@@ -109,15 +159,40 @@
 <div id="lightbox"><img alt=""></div>
 <div id="scrim"></div>
 <nav id="drawer" aria-label="工作区导航">
-  <div class="dhead"><span class="brand-mark"><span class="ms">waves</span></span><span class="brand grow">EFAgent</span><button class="icon-btn state" id="sessionSearchToggle" title="搜索会话" aria-expanded="false" aria-controls="sessionSearch"><span class="ms">search</span></button><button class="icon-btn state" id="drawerClose" title="关闭"><span class="ms">close</span></button></div>
-  <button class="newbtn state" id="newSession2"><span class="ms">edit_square</span>新分析 <kbd>Ctrl K</kbd></button>
-  <div class="workspace-nav"><button data-panel="data"><span class="ms">folder_open</span>文件</button><button data-panel="model"><span class="ms">hub</span>识别模型</button><button data-panel="skill"><span class="ms">extension</span>方法</button><button data-panel="art"><span class="ms">description</span>结果</button></div>
+  <div class="dhead">
+    <span class="brand-mark"><span class="ms">waves</span></span>
+    <span class="brand grow">EFAgent</span>
+    <button class="icon-btn state" id="sessionSearchToggle" title="搜索会话" aria-expanded="false" aria-controls="sessionSearch"><span class="ms">search</span></button>
+    <button class="icon-btn state" id="drawerClose" title="关闭"><span class="ms">close</span></button>
+  </div>
+  <button class="newbtn" id="newSession2"><span class="ms">add</span><span>新分析</span><kbd>Ctrl K</kbd></button>
+  <div class="workspace-nav" aria-label="工作区视图">
+    <button data-panel="art" title="当前会话的分析产物"><span class="ms">results</span><span>产物</span></button>
+    <button data-panel="data" title="当前会话的输入文件"><span class="ms">folder_open</span><span>文件</span></button>
+    <span class="nav-divider" aria-hidden="true"></span>
+    <button data-panel="model" title="EEG / 人脸识别模型目录"><span class="ms">models</span><span>识别模型</span></button>
+    <button data-panel="skill" title="分析方法目录"><span class="ms">methods</span><span>分析方法</span></button>
+  </div>
   <div class="session-list-heading"><span class="section-label" id="sessionListTitle">工作区</span><button class="icon-btn" id="mountWorkspace" title="选择本地文件夹"><span class="ms">add</span></button><button class="icon-btn" id="trashToggle" title="打开回收站"><span class="ms">delete_sweep</span></button></div>
   <input id="sessionSearch" class="session-search" placeholder="搜索会话" aria-label="搜索对话" hidden>
   <div id="sesList" style="overflow-y:auto;flex:1"></div>
-<div class="sidebar-footer"><span class="dot" id="workerDot"></span><span id="workerStatus">本地服务</span><span class="grow"></span><button class="icon-btn state" id="themeBtn" title="切换主题"><span class="ms">dark_mode</span></button></div></nav>
+  <div class="sidebar-footer">
+    <span class="worker-pill"><span class="dot" id="workerDot"></span><span id="workerStatus">本地服务</span></span>
+    <span class="grow"></span>
+    <button class="icon-btn state" id="themeBtn" title="切换主题"><span class="ms">dark_mode</span></button>
+  </div>
+</nav>
 
-<div class="llm-picker" id="llmPicker" popover role="dialog" aria-label="选择对话模型"><div class="llm-picker-head">模型路由<button class="icon-btn" id="refreshLLMModels" title="刷新模型列表"><span class="ms">refresh</span></button></div><div class="llm-role-tabs" id="llmRoleTabs" role="tablist" aria-label="模型职责"><button type="button" role="tab" class="on" data-llm-role="chat" aria-selected="true">对话与推理</button><button type="button" role="tab" data-llm-role="vision" aria-selected="false">视觉识图</button></div><div class="llm-role-hint" id="llmRoleHint">负责任务规划、工具调用与报告生成</div><input id="llmSearch" class="llm-search" type="search" placeholder="搜索模型…" aria-label="搜索模型"><div class="llm-options" id="llmOptions" role="listbox" aria-label="网关模型"></div></div>
+<div class="llm-picker" id="llmPicker" popover role="dialog" aria-label="选择模型">
+  <div class="llm-picker-head">
+    <div class="llm-role-tabs" id="llmRoleTabs" role="tablist" aria-label="模型职责">
+      <button type="button" role="tab" class="on" data-llm-role="chat" aria-selected="true">对话</button>
+      <button type="button" role="tab" data-llm-role="vision" aria-selected="false">识图</button>
+    </div>
+    <button class="icon-btn" id="refreshLLMModels" title="刷新模型列表"><span class="ms">refresh</span></button>
+  </div>
+  <div class="llm-options" id="llmOptions" role="listbox" aria-label="网关模型"></div>
+</div>
 
 <div class="session-menu workspace-menu" id="workspaceMenu" popover role="menu" aria-label="工作区操作">
   <div id="workspaceMenuTitle" class="menu-title"></div>
@@ -146,6 +221,7 @@
 </dialog>
 
 <script src="/static/projection.js" defer></script>
+<script src="/static/viewer-state.js" defer></script>
 <script src="/static/citations.js" defer></script>
 <script src="/static/icons.js" defer></script>
 <script src="/static/transcript-ui.js" defer></script>

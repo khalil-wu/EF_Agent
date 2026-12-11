@@ -182,7 +182,7 @@ if [ "$worker_action" != reuse ]; then
     (cd "$repo" || exit 1; nohup "$EEGAGENT_PYTHON" -m uvicorn eegagent.worker.app:app --host "$worker_host" --port "$worker_port" --app-dir "$repo/src" >> "$logs/worker.log" 2>&1 & echo $! > "$logs/worker.pid")
     ready=0
     for _ in $(seq 1 90); do
-        if health "$EEGAGENT_WORKER_URL" >/dev/null; then ready=1; break; fi
+        if health "$EEGAGENT_WORKER_URL" >/dev/null && [ "$(service_build_id "$EEGAGENT_WORKER_URL")" = "$EEGAGENT_WORKER_BUILD_ID" ]; then ready=1; break; fi
         sleep 1
     done
     if [ "$ready" -ne 1 ]; then
@@ -197,7 +197,7 @@ if [ "$gateway_action" != reuse ]; then
     (cd "$repo/gateway" || exit 1; nohup "$binary" >> "$logs/gateway.log" 2>&1 & echo $! > "$logs/gateway.pid")
     ready=0
     for _ in $(seq 1 30); do
-        if health "$gateway_url" >/dev/null; then ready=1; break; fi
+        if health "$gateway_url" >/dev/null && [ "$(service_build_id "$gateway_url")" = "$EEGAGENT_GATEWAY_BUILD_ID" ]; then ready=1; break; fi
         sleep 1
     done
     if [ "$ready" -ne 1 ]; then

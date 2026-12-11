@@ -8,6 +8,40 @@ const plots:Record<string,[string,string]>={
   clean_asr:['ASR 清洗前后对照','对照 ASR 处理前后的通道波形。']
 };
 const labels:Record<string,string>={report:'分析报告',plot:'分析图表',features:'特征数组',windows:'分窗数据',normalized_signal:'处理后的信号',table:'数据表',prediction:'模型预测',emotion_assessment:'情绪特征审阅记录',aggregate:'汇总数据',compat_report:'模型输入检查'};
+const genericArtifactFilename=/^(?:art_[0-9a-f]+|plot|table|report|signal|features|windows|output|result|export)\.[a-z0-9]+$/i;
+function uriFilename(uri?:string):string{
+  if(!uri)return '';
+  const base=String(uri).split(/[\\/]/).at(-1)||'';
+  return base&&!genericArtifactFilename.test(base)?base:'';
+}
+export function isCodeArtifact(item:any):boolean{
+  const fmt=String(item?.summary?.format||'').toLowerCase(),media=String(item?.media_type||'');
+  return media==='text/x-python'||fmt==='py'||/\.(py|sh|ipynb)$/i.test(item?.uri||'');
+}
+export function resultCategory(item:any):'plot'|'table'|'report'|'code'|'other'{
+  if(isCodeArtifact(item))return 'code';
+  if(item?.kind==='plot')return 'plot';
+  if(item?.kind==='table')return 'table';
+  if(item?.kind==='report')return 'report';
+  return 'other';
+}
+export function savedFileCategory(path?:string):'plot'|'table'|'report'|'code'|'other'{
+  const ext=String(path||'').match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase()||'';
+  if(['png','svg','jpg','jpeg','webp'].includes(ext))return 'plot';
+  if(['csv','tsv','xlsx','xls'].includes(ext))return 'table';
+  if(['md','markdown','pdf','html','txt'].includes(ext))return 'report';
+  if(['py','json','yaml','yml','toml','sh','js','ts'].includes(ext))return 'code';
+  return 'other';
+}
+export function resultKindLabel(item:any):string{
+  if(isCodeArtifact(item))return '复现脚本';
+  const fmt=String(item?.summary?.format||'').toLowerCase();
+  if(item?.kind==='table'){
+    const binary=fmt&&!['csv','tsv','txt','json'].includes(fmt)||/\.(npz|npy|h5|edf|bdf)$/i.test(item?.uri||'');
+    return binary?'二进制数据':'数据表';
+  }
+  return ({plot:'图表',report:'报告',normalized_signal:'EEG 信号',prediction:'模型预测',emotion_assessment:'情绪审阅',features:'特征数组',windows:'时间窗',aggregate:'汇总数据',compat_report:'兼容检查'} as Record<string,string>)[item?.kind]||'分析产物';
+}
 export function resultGroupTitle(row:any,lookup:(id:string)=>any,sourceName:(id:string)=>string){
   const items=resultItems(row.artifacts,lookup),tools=row.entries.filter((entry:any)=>entry.type==='tool');
   const methods=new Set(items.map(item=>item.summary?.method).filter(Boolean));
@@ -56,23 +90,48 @@ export function workspaceSummary(deliveries:any[]):string{
 export function resultTitle(item:any):string{
   const s=item.summary||{};
   if(s.title)return s.title;
-  if(item.kind==='plot')return plots[s.kind]?.[0]||'分析图表';
-  if(item.kind==='table'&&s.format)return s.features?.length||s.columns?.includes('feature')&&s.columns?.includes('window')?'逐窗特征':s.label_definitions?'预测结果':s.columns?.includes('channel')?'通道数据':'数据表';
+  if(isCodeArtifact(item))return uriFilename(item.uri)||'复现分析脚本';
+  if(item.kind==='plot')return plots[s.kind]?.[0]||(s.kind?`图表 · ${s.kind}`:uriFilename(item.uri)||'分析图表');
+  if(item.kind==='table'&&s.format){
+    if(s.features?.length||s.columns?.includes('feature')&&s.columns?.includes('window'))return '逐窗特征';
+    if(s.label_definitions)return '预测结果';
+    if(s.columns?.includes('channel'))return '通道数据';
+    if(s.file_count!=null&&Array.isArray(s.preview))return '工作区信号质量汇总';
+    return uriFilename(item.uri)||'数据表';
+  }
   if(item.kind==='prediction')return s.method==='model_inference'?'模型预测':'预测产物';
   if(item.kind==='emotion_assessment'&&s.assessment_status==='hypothesis')return '候选情绪假设';
-  return labels[item.kind]||'分析文件';
+  return labels[item.kind]||uriFilename(item.uri)||'分析文件';
 }
 export function resultDescription(item:any):string{
   const s=item.summary||{};
   if(item.kind==='normalized_signal'&&s.method==='asr')return `ASR 清洗 · 截止参数 ${s.cutoff}${s.n_channels?' · '+s.n_channels+' 通道':''}`;
-  return s.description||plots[s.kind]?.[1]||s.caption||'';
+  if(s.description||plots[s.kind]?.[1]||s.caption)return s.description||plots[s.kind]?.[1]||s.caption;
+  if(item.kind==='table'){
+    const parts=[s.rows!=null&&`${s.rows} 行`,Array.isArray(s.columns)&&s.columns.length&&`${s.columns.length} 列`,s.file_count!=null&&`${s.file_count} 个文件`].filter(Boolean);
+    if(parts.length)return parts.join(' · ');
+  }
+  if(item.kind==='normalized_signal'){
+    const parts=[s.n_channels&&`${s.n_channels} 通道`,s.sample_rate_hz&&`${s.sample_rate_hz} Hz`,s.duration_s!=null&&`${s.duration_s} s`].filter(Boolean);
+    if(parts.length)return parts.join(' · ');
+  }
+  if(item.kind==='features'){
+    const parts=[s.n_windows&&`${s.n_windows} 窗`,s.n_channels&&`${s.n_channels} 通道`,Array.isArray(s.features)&&s.features.length&&`${s.features.length} 类特征`].filter(Boolean);
+    if(parts.length)return parts.join(' · ');
+  }
+  if(item.kind==='windows'){
+    const parts=[s.n_windows&&`${s.n_windows} 个时间窗`,s.window_s&&`窗长 ${s.window_s} s`].filter(Boolean);
+    if(parts.length)return parts.join(' · ');
+  }
+  if(item.kind==='prediction'&&s.prediction_count)return `${s.prediction_count} 个预测窗口`;
+  return '';
 }
 export function resultFormat(item:any):string{
   if(item.summary?.format)return item.summary.format.toUpperCase();
-  const extension=item.uri?.match(/\.(npy|npz|csv|json|md|pdf|png|svg|jpg|jpeg)$/i)?.[1];
+  const extension=item.uri?.match(/\.(npy|npz|csv|tsv|json|md|pdf|png|svg|jpg|jpeg|py|txt)$/i)?.[1];
   if(extension&&item.kind!=='plot')return extension.toUpperCase();
   if(item.kind==='plot')return (item.summary?.available_formats||['png']).map((value:string)=>value.toUpperCase()).join(' / ');
-  return ({features:'NPZ',windows:'NPZ',normalized_signal:'NPZ',report:'报告',table:'表格',prediction:'预测结果',emotion_assessment:'评估记录',aggregate:'汇总'} as Record<string,string>)[item.kind]||'数据';
+  return ({features:'NPZ',windows:'NPZ',normalized_signal:'NPZ',report:'MD',table:'表格',prediction:'预测结果',emotion_assessment:'评估记录',aggregate:'汇总'} as Record<string,string>)[item.kind]||'数据';
 }
 export const isProcessResult=(item:any)=>['features','windows','compat_report'].includes(item.kind);
 function identity(item:any,lookup:(id:string)=>any){
@@ -91,6 +150,6 @@ export function resultItems(ids:string[],lookup:(id:string)=>any){
   return [...items.values()];
 }
 export function resultSummary(items:any[]):string{
-  const counts=[['张图',items.filter(item=>item.kind==='plot').length],['份表',items.filter(item=>item.kind==='table').length],['份报告',items.filter(item=>item.kind==='report').length],['份 EEG 数据',items.filter(item=>item.kind==='normalized_signal').length],['项结果',items.filter(item=>!['plot','table','report','normalized_signal'].includes(item.kind)&&!isProcessResult(item)).length],['项过程数据',items.filter(isProcessResult).length]] as const;
+  const counts=[['张图',items.filter(item=>item.kind==='plot').length],['份表',items.filter(item=>item.kind==='table').length],['份报告',items.filter(item=>item.kind==='report'&&!isCodeArtifact(item)).length],['份脚本',items.filter(isCodeArtifact).length],['份 EEG 数据',items.filter(item=>item.kind==='normalized_signal').length],['项结果',items.filter(item=>!['plot','table','report','normalized_signal'].includes(item.kind)&&!isProcessResult(item)).length],['项过程数据',items.filter(isProcessResult).length]] as const;
   return counts.filter(([,count])=>count).map(([label,count])=>count+' '+label).join(' · ')||items.length+' 项过程数据';
 }

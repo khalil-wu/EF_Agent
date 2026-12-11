@@ -53,7 +53,9 @@ const ExecutionDetails=(()=>{
         if(!Array.isArray(result.files))add(input,'文件类型',({eeg:'EEG',video:'视频',any:'全部',all:'全部'})[args.kind]);
         if(Array.isArray(result.files)){
           const total=Number.isFinite(result.total)?result.total:result.files.length;
-          add(method,'命中数量',total>0?(result.truncated?`共 ${total} 个文件（显示前 ${result.files.length} 个）`:`${total} 个文件`):'未找到匹配文件');
+          const shownCount=Math.min(result.files.length,20);
+          const clipped=Boolean(result.truncated)||result.files.length>shownCount||total>shownCount;
+          add(method,'命中数量',total>0?(clipped?`共 ${total} 个文件（显示前 ${shownCount} 个）`:`${total} 个文件`):'未找到匹配文件');
         }
         break;
       }

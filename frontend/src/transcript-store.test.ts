@@ -7,6 +7,105 @@ const turns=(store:Store)=>store.getSnapshot().rows.filter((row):row is Turn=>ro
 const entry=(store:Store,id:string)=>turns(store).flatMap(row=>row.entries).find(item=>item.id===id)!;
 const replay=(store:Store,events:Event[])=>events.forEach(store.apply);
 
+test('explicit message origin hides harness controls without hiding literal user input',()=>{
+  const store=createTranscriptStore();
+  store.hydrate({running:false,messages:[
+    {role:'user',origin:'user',content:'<reflection>这是我实际输入的文字</reflection>'},
+    {role:'user',origin:'harness',content:'内部控制，不以固定标签开头'},
+    {role:'assistant',phase:'final_answer',content:'正常回答'},
+  ]});
+  const users=store.getSnapshot().rows.filter(row=>row.type==='user');
+  assert.equal(users.length,1);
+  assert.match(users[0].text,/这是我实际输入/);
+});
+
+test('legacy generation-limit controls do not create a user bubble or split one request',()=>{
+  const store=createTranscriptStore();
+  store.hydrate({running:false,messages:[
+    {role:'user',content:'分析数据'},
+    {role:'assistant',phase:'interrupted',content:'第一部分'},
+    {role:'user',content:'<generation_limit>内部恢复指令</generation_limit>'},
+    {role:'assistant',phase:'final_answer',content:'后续结果'},
+  ]});
+  assert.equal(store.getSnapshot().rows.filter(row=>row.type==='user').length,1);
+  assert.equal(turns(store).length,1);
+});
+
+test('authoritative message completion repairs a missing delta without appending duplicates',()=>{
+  const store=createTranscriptStore();
+  replay(store,[
+    {type:'message_started',message_id:'answer'},
+    {type:'message_delta',message_id:'answer',text:'不完整'},
+    {type:'message_completed',message_id:'answer',phase:'final_answer',text:'完整最终回答'},
+  ]);
+  assert.equal((entry(store,'answer') as Message).text,'完整最终回答');
+  assert.equal(turns(store)[0].entries.length,1);
+});
+
+test('run-scoped terminal events and replay cannot close a newer request',()=>{
+  const store=createTranscriptStore();
+  store.addUser({text:'第一轮'});store.addTurn('old');
+  replay(store,[{type:'agent_start',run_id:'run_old',sequence:1},{type:'message_started',run_id:'run_old',sequence:2,message_id:'old-message'}]);
+  store.addUser({text:'第二轮'});store.addTurn('new');
+  replay(store,[{type:'agent_start',run_id:'run_new',sequence:1},{type:'message_started',run_id:'run_new',sequence:2,message_id:'new-message'},
+    {type:'message_delta',run_id:'run_new',sequence:3,message_id:'new-message',text:'新回答'},
+    {type:'message_delta',run_id:'run_new',sequence:3,message_id:'new-message',text:'重复文本'},
+    {type:'error',run_id:'run_old',sequence:3,text:'旧轮错误'}]);
+  assert.equal(turns(store)[1].running,true);
+  assert.equal(turns(store)[1].error,undefined);
+  assert.equal(turns(store)[0].error,'旧轮错误');
+  assert.equal((entry(store,'new-message') as Message).text,'新回答');
+});
+
+test('rejected and superseded candidates keep their identity without becoming public progress',()=>{
+  const store=createTranscriptStore();
+  store.hydrate({running:false,last_stopped:true,last_stop_reason:'process_exit',messages:[
+    {role:'user',content:'hi'},
+    {role:'assistant',message_id:'draft',phase:'commentary',content:'旧候选答案'},
+    {role:'user',content:'<reflection>继续处理</reflection>'},
+  ]});
+  assert.equal((entry(store,'draft') as Message).phase,'candidate');
+  assert.equal(turns(store)[0].stopReason,'process_exit');
+  replay(store,[{type:'session_saved'}]);
+  assert.equal(turns(store)[0].status,'interrupted','saving must not turn recovery into completion');
+});
+
+test('a durable run restores its final identity and exact termination reason',()=>{
+  const store=createTranscriptStore();
+  const record={id:'run_a',status:'interrupted',reason:'process_exit',message_ids:['answer'],final_message_id:'answer'};
+  store.hydrate({running:false,runs:[record],messages:[
+    {role:'user',origin:'user',content:'分析数据'},
+    {role:'assistant',message_id:'answer',phase:'final_answer',content:'已完成的部分'},
+  ]});
+  const row=turns(store)[0];
+  assert.equal(row.runId,'run_a');assert.equal(row.finalMessageId,'answer');
+  assert.equal(row.stopReason,'process_exit');assert.equal(row.stopped,true);
+});
+
+test('steering creates a new visible turn within the same run without moving old items',()=>{
+  const store=createTranscriptStore();
+  store.addUser({text:'原请求'});
+  replay(store,[{type:'agent_start',run_id:'same'},{type:'message_started',run_id:'same',message_id:'first'}]);
+  store.addUser({text:'补充要求'});
+  replay(store,[{type:'message_completed',run_id:'same',message_id:'first',phase:'commentary',text:'先读取数据'},
+    {type:'turn_start',run_id:'same'},{type:'message_started',run_id:'same',message_id:'second'},
+    {type:'message_completed',run_id:'same',message_id:'second',phase:'final_answer',text:'最终回答'},
+    {type:'run_finished',run_id:'same',result:{id:'same',status:'completed',final_message_id:'second'}}]);
+  assert.equal(turns(store).length,2);
+  assert.equal(turns(store)[0].entries[0].id,'first');
+  assert.equal(turns(store)[1].entries[0].id,'second');
+  assert.equal(turns(store)[1].running,false);
+});
+
+test('a lost browser connection does not fabricate a failed or stopped backend task',()=>{
+  const store=createTranscriptStore();
+  store.addTurn();replay(store,[{type:'message_started',message_id:'active'}]);
+  store.connectionLost();
+  const row=turns(store)[0];
+  assert.equal(row.running,true);assert.equal(row.error,undefined);assert.equal(row.stopped,false);
+  assert.equal(row.disconnected,true);
+});
+
 test('provider reasoning stays transient, ends with its turn and ignores expired replay',()=>{
   const store=createTranscriptStore(),ts=new Date().toISOString();
   store.addTurn('first');store.apply({type:'message_started',message_id:'reason-first'});

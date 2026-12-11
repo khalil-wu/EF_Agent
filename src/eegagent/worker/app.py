@@ -24,7 +24,7 @@ from typing import Literal
 from threading import Thread
 
 from fastapi import FastAPI, Query
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from eegagent.worker.progress import channel
 from pydantic import BaseModel
 
@@ -37,6 +37,7 @@ from eegagent.knowledge.documents import get_document_chunk
 from eegagent.worker import workspaces
 from eegagent.worker.folder_picker import pick_directory
 from eegagent.worker.local_security import LocalOnlyMiddleware
+from eegagent.worker.outputs import plot
 
 app = FastAPI(title="EFAgent signal worker", version="0.3")
 app.add_middleware(LocalOnlyMiddleware)
@@ -323,6 +324,21 @@ def get_artifact_file(artifact_id: str):
                             filename=download_filename(rec, path.suffix))
     except (FileNotFoundError, PermissionError) as exc:
         return JSONResponse({"status": "error", "error": {"code": "not_found", "message": str(exc)}}, status_code=404)
+
+
+@app.get("/artifacts/{artifact_id}/waveform")
+def artifact_waveform(artifact_id: str):
+    try:
+        record = load_artifact(artifact_id)
+        if record["kind"] != "normalized_signal":
+            raise ValueError("Only processed signals have waveform previews")
+        result = plot("raw", artifact_id, _preview=True)
+        return Response(result["preview_png"], media_type="image/png",
+                        headers={"Cache-Control": "private, max-age=3600"})
+    except FileNotFoundError:
+        return JSONResponse({"error": "Signal artifact not found"}, status_code=404)
+    except (PermissionError, ValueError) as error:
+        return JSONResponse({"error": str(error)}, status_code=400)
 
 
 @app.get("/knowledge")

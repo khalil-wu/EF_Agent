@@ -22,40 +22,42 @@ import (
 var idRe = regexp.MustCompile(`^ses_[0-9a-f]{6,}$`)
 
 type Snapshot struct {
-	ID                string                     `json:"session_id"`
-	Title             string                     `json:"title"`
-	ParentSessionID   string                     `json:"parent_session_id,omitempty"`
-	DeletedAt         *time.Time                 `json:"deleted_at,omitempty"`
-	Mode              contracts.PermissionMode   `json:"mode"`
-	LLMModel          string                     `json:"llm_model,omitempty"`
-	VisionModel       string                     `json:"vision_model,omitempty"`
-	ImageObservations map[string]string          `json:"image_observations,omitempty"`
-	WorkspaceID       string                     `json:"workspace_id,omitempty"`
-	ActiveSkill        string                            `json:"active_skill"`
-	Plan               []agent.PlanStep                  `json:"plan,omitempty"`
-	CurrentUserRequest string                            `json:"current_user_request,omitempty"`
-	DomainState        map[string]json.RawMessage        `json:"domain_state,omitempty"`
-	Ledger             *harness.ExecutionEvidenceLedger  `json:"ledger,omitempty"`
-	PreprocessRequest  string                            `json:"preprocess_request,omitempty"`
-	Preprocessing      []*agent.PreprocessState          `json:"preprocessing,omitempty"`
-	Messages          []llm.Message              `json:"messages"`
-	ArchivedMessages  []llm.Message              `json:"archived_messages,omitempty"`
-	Manifests         []*contracts.Manifest      `json:"manifests"`
-	StagedManifests   []*contracts.Manifest      `json:"staged_manifests,omitempty"`
-	Previews          map[string]json.RawMessage `json:"previews,omitempty"`
-	Knowledge         []json.RawMessage          `json:"knowledge,omitempty"`
-	Sources           map[string]json.RawMessage `json:"sources,omitempty"`
-	KnowledgeFacts    []json.RawMessage          `json:"knowledge_facts,omitempty"`
-	Artifacts         []json.RawMessage          `json:"artifacts"`
-	ScratchFiles      []string                   `json:"scratch_files,omitempty"`
-	Summaries         []string                   `json:"summaries"`
-	Usage             []agent.TurnUsage          `json:"usage,omitempty"`
-	CreatedAt         time.Time                  `json:"created_at"`
-	UpdatedAt         time.Time                  `json:"updated_at"`
-	LastError         string                     `json:"last_error,omitempty"`
-	LastStopped       bool                       `json:"last_stopped,omitempty"`
-	PendingInput      *agent.InputRequest        `json:"pending_input,omitempty"`
-	Running           bool                       `json:"running,omitempty"`
+	ID                 string                           `json:"session_id"`
+	Title              string                           `json:"title"`
+	ParentSessionID    string                           `json:"parent_session_id,omitempty"`
+	DeletedAt          *time.Time                       `json:"deleted_at,omitempty"`
+	Mode               contracts.PermissionMode         `json:"mode"`
+	LLMModel           string                           `json:"llm_model,omitempty"`
+	VisionModel        string                           `json:"vision_model,omitempty"`
+	ImageObservations  map[string]string                `json:"image_observations,omitempty"`
+	WorkspaceID        string                           `json:"workspace_id,omitempty"`
+	ActiveSkill        string                           `json:"active_skill"`
+	Plan               []agent.PlanStep                 `json:"plan,omitempty"`
+	CurrentUserRequest string                           `json:"current_user_request,omitempty"`
+	DomainState        map[string]json.RawMessage       `json:"domain_state,omitempty"`
+	Ledger             *harness.ExecutionEvidenceLedger `json:"ledger,omitempty"`
+	PreprocessRequest  string                           `json:"preprocess_request,omitempty"`
+	Preprocessing      []*agent.PreprocessState         `json:"preprocessing,omitempty"`
+	Messages           []llm.Message                    `json:"messages"`
+	ArchivedMessages   []llm.Message                    `json:"archived_messages,omitempty"`
+	Manifests          []*contracts.Manifest            `json:"manifests"`
+	StagedManifests    []*contracts.Manifest            `json:"staged_manifests,omitempty"`
+	Previews           map[string]json.RawMessage       `json:"previews,omitempty"`
+	Knowledge          []json.RawMessage                `json:"knowledge,omitempty"`
+	Sources            map[string]json.RawMessage       `json:"sources,omitempty"`
+	KnowledgeFacts     []json.RawMessage                `json:"knowledge_facts,omitempty"`
+	Artifacts          []json.RawMessage                `json:"artifacts"`
+	ScratchFiles       []string                         `json:"scratch_files,omitempty"`
+	Summaries          []string                         `json:"summaries"`
+	Usage              []agent.TurnUsage                `json:"usage,omitempty"`
+	CreatedAt          time.Time                        `json:"created_at"`
+	UpdatedAt          time.Time                        `json:"updated_at"`
+	LastError          string                           `json:"last_error,omitempty"`
+	LastStopped        bool                             `json:"last_stopped,omitempty"`
+	LastStopReason     string                           `json:"last_stop_reason,omitempty"`
+	Runs               []*agent.RunRecord               `json:"runs,omitempty"`
+	PendingInput       *agent.InputRequest              `json:"pending_input,omitempty"`
+	Running            bool                             `json:"running,omitempty"`
 }
 
 type Meta struct {
@@ -87,6 +89,7 @@ func Save(storage string, s *agent.Session) error {
 	snap.StagedManifests = s.StagedManifests
 	snap.Sources = s.Sources
 	snap.LastError, snap.LastStopped = s.LastError, s.LastStopped
+	snap.LastStopReason, snap.Runs = s.LastStopReason, s.Runs
 	snap.LLMModel = s.LLMModel
 	snap.VisionModel = s.VisionModel
 	snap.ImageObservations = s.ImageObservations
@@ -157,6 +160,7 @@ func Load(storage, id string, sk []*skills.Skill) (*agent.Session, error) {
 	s.Previews, s.Knowledge, s.KnowledgeFacts = snap.Previews, snap.Knowledge, snap.KnowledgeFacts
 	s.StagedManifests = snap.StagedManifests
 	s.LastError, s.LastStopped = snap.LastError, snap.LastStopped
+	s.LastStopReason, s.Runs = snap.LastStopReason, snap.Runs
 	s.LLMModel = snap.LLMModel
 	s.VisionModel = snap.VisionModel
 	s.ImageObservations = snap.ImageObservations
@@ -171,6 +175,12 @@ func Load(storage, id string, sk []*skills.Skill) (*agent.Session, error) {
 	s.SavePreprocessDomainState(st)
 	if snap.Running {
 		s.LastStopped = true
+		s.LastStopReason = "process_exit"
+		for _, run := range s.Runs {
+			if run != nil && run.Status == "running" {
+				run.Status, run.Reason = "interrupted", "process_exit"
+			}
+		}
 	} // A saved active run was interrupted by process exit.
 	s.ParentSessionID, s.DeletedAt = snap.ParentSessionID, snap.DeletedAt
 	s.ArchivedMessages = snap.ArchivedMessages
